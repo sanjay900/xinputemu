@@ -17,6 +17,11 @@ Supported instruments:
 - download and extract the [latest release](https://github.com/sanjay900/xinputemu/releases/latest)
 - copy all xinputXYZ.dll's next to the game executable and start the game
 
+##### Santroller 2 on Wine
+When Proton replaces a Santroller gamepad's serial, the emulator can use the matching config interface's index to find
+its USB descriptor. This is a fallback after exact serial matching; identical devices can still be paired incorrectly
+if Proton enumerates their interfaces in different orders.
+
 ##### Raphnet adapters on Wine
 Wine's SDL backend maps raphnet adapters as classic controllers, which drops strum up, whammy and the slider.
 Give Wine raw HID access to them instead:

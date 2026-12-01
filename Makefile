@@ -1,6 +1,6 @@
 # Important stuff
 CFLAGS = -static-libgcc
-LIBS = -luuid -ldxguid -ldinput -ldinput8 -lhid -lcfgmgr32 -lwbemuuid -lole32 -loleaut32 -lhidapi
+LIBS = -luuid -ldxguid -ldinput -ldinput8 -lhid -lcfgmgr32 -lsetupapi -lwbemuuid -lole32 -loleaut32 -lhidapi
 
 # (maybe) distro-specific stuff
 MINGW32 = i686-w64-mingw32
@@ -86,6 +86,17 @@ build/32/gip_probe.exe: tools/gip_probe.c
 	${GCC32} ${CFLAGS} -Wall ${INCLUDE_DIR32} $< -lruntimeobject -o $@
 
 gip_probe: build/32/gip_probe.exe
+
+build/64/hidapi.dll: hidapi-win/x64/hidapi.dll
+	mkdir -p build/64/
+	cp $< $@
+
+build/64/proton_identity_test.exe: tests/proton_identity_test.c dumbxinputemu/dinput_input.c build/64/hidapi.dll
+	mkdir -p build/64/
+	${GCC64} ${CFLAGS} ${INCLUDE_DIR64} ${LIB_DIR64} $< ${LIBS} -lxinput -o $@
+
+test-proton-identity: build/64/proton_identity_test.exe
+	wine build/64/proton_identity_test.exe
 
 clean:
 	rm -f dumbxinputemu/*.o

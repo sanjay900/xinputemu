@@ -18,6 +18,8 @@
 #include <math.h>
 #include <winreg.h>
 #include <cfgmgr32.h>
+#include <winuser.h>
+#include <setupapi.h>
 typedef enum
 {
     gamepad,
@@ -1248,7 +1250,7 @@ static bool sysfs_read_text(const char *device, const char *attribute, char *out
 }
 
 // Whether a USB device in sysfs has this VID / PID, and this serial when we have one (USB serials are ASCII)
-static bool sysfs_device_matches(const char *device, uint16_t vid, uint16_t pid, const wchar_t *serial)
+static bool sysfs_device_matches(const char *device, uint16_t vid, uint16_t pid, const wchar_t *serial, bool diagnose)
 {
     CHAR value[128];
     // interfaces are named bus-port:config.interface, we only want the devices themselves
@@ -1263,8 +1265,20 @@ static bool sysfs_device_matches(const char *device, uint16_t vid, uint16_t pid,
         CHAR narrow_serial[128] = {0};
         for (int i = 0; serial[i] && i < (int)sizeof(narrow_serial) - 1; i++)
             narrow_serial[i] = (CHAR)serial[i];
-        if (!sysfs_read_text(device, "serial", value, sizeof(value)) || strcasecmp(value, narrow_serial) != 0)
+        if (!sysfs_read_text(device, "serial", value, sizeof(value)))
+        {
+            if (diagnose)
+                TRACE("Sysfs device %s matches %04x:%04x but its serial is unavailable (expected %s)\n",
+                      device, vid, pid, narrow_serial);
             return false;
+        }
+        if (strcasecmp(value, narrow_serial) != 0)
+        {
+            if (diagnose)
+                TRACE("Sysfs device %s matches %04x:%04x but serial %s does not match %s\n",
+                      device, vid, pid, value, narrow_serial);
+            return false;
+        }
     }
     return true;
 }
@@ -1285,7 +1299,7 @@ static bool sysfs_read_bcd_device(uint16_t vid, uint16_t pid, const wchar_t *ser
     do
     {
         CHAR value[16];
-        if (sysfs_device_matches(entry.cFileName, vid, pid, serial) && seen++ == index &&
+        if (sysfs_device_matches(entry.cFileName, vid, pid, serial, false) && seen++ == index &&
             sysfs_read_text(entry.cFileName, "bcdDevice", value, sizeof(value)))
         {
             *bcd_device = (uint16_t)strtoul(value, NULL, 16);
@@ -1295,6 +1309,33 @@ static bool sysfs_read_bcd_device(uint16_t vid, uint16_t pid, const wchar_t *ser
     } while (!found && seen <= index && FindNextFileA(find, &entry));
     FindClose(find);
     return found;
+}
+
+static bool sysfs_serial_is_unique(uint16_t vid, uint16_t pid, const wchar_t *serial)
+{
+    WIN32_FIND_DATAA entry;
+    HANDLE find = FindFirstFileA(SYSFS_USB_DEVICES "\\*", &entry);
+    if (find == INVALID_HANDLE_VALUE)
+    {
+        TRACE("Unable to enumerate sysfs USB devices for serial matching (%lu)\n", GetLastError());
+        return false;
+    }
+    int matches = 0;
+    do
+    {
+        if (sysfs_device_matches(entry.cFileName, vid, pid, serial, false))
+            matches++;
+    } while (FindNextFileA(find, &entry));
+    DWORD error = GetLastError();
+    FindClose(find);
+    if (error != ERROR_NO_MORE_FILES)
+    {
+        TRACE("Unable to finish enumerating sysfs USB devices (%lu)\n", error);
+        return false;
+    }
+    if (matches != 1)
+        TRACE("Cannot use heuristic serial %ls: %d matching sysfs USB devices\n", serial, matches);
+    return matches == 1;
 }
 
 // The SDL backend in Wine only passes a device's VID, PID, version, name and serial through, so the vendor descriptors
@@ -1314,27 +1355,44 @@ static bool sysfs_read_identity(uint16_t vid, uint16_t pid, const wchar_t *seria
         return false;
     }
     bool found = false;
+    bool matched_device = false;
     int seen = 0;
     static uint8_t descriptors[65536];
     do
     {
-        if (!sysfs_device_matches(entry.cFileName, vid, pid, serial))
+        if (!sysfs_device_matches(entry.cFileName, vid, pid, serial, true))
             continue;
+        matched_device = true;
 
         CHAR path[MAX_PATH];
         snprintf(path, sizeof(path), SYSFS_USB_DEVICES "\\%s\\descriptors", entry.cFileName);
         HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
         if (file == INVALID_HANDLE_VALUE)
+        {
+            TRACE("Unable to open descriptors for sysfs device %s (%lu)\n", entry.cFileName, GetLastError());
             continue;
+        }
         DWORD length = 0, read;
-        while (length < sizeof(descriptors) && ReadFile(file, descriptors + length, sizeof(descriptors) - length, &read, NULL) && read)
+        while (length < sizeof(descriptors))
+        {
+            if (!ReadFile(file, descriptors + length, sizeof(descriptors) - length, &read, NULL))
+            {
+                TRACE("Unable to read descriptors for sysfs device %s after %lu bytes (%lu)\n",
+                      entry.cFileName, length, GetLastError());
+                break;
+            }
+            if (!read)
+                break;
             length += read;
+        }
         CloseHandle(file);
 
         // the device descriptor, then each configuration descriptor with its interfaces, endpoints and class descriptors
         bool in_interface = false;
         uint8_t class = 0, sub_class = 0, protocol = 0;
-        for (DWORD i = 0; i + 2 <= length && descriptors[i] >= 2 && i + descriptors[i] <= length && !found; i += descriptors[i])
+        int seen_before = seen;
+        DWORD i;
+        for (i = 0; i + 2 <= length && descriptors[i] >= 2 && i + descriptors[i] <= length && !found; i += descriptors[i])
         {
             const uint8_t *descriptor = descriptors + i;
             if (descriptor[1] == 0x04 && descriptor[0] >= 9)
@@ -1371,7 +1429,16 @@ static bool sysfs_read_identity(uint16_t vid, uint16_t pid, const wchar_t *seria
         }
         if (found)
             TRACE("Found %s descriptor for %04x:%04x interface %d in %s: %02x\n", xinput ? "XInput" : "Santroller", vid, pid, index, entry.cFileName, *subtype);
+        else
+        {
+            if (i < length)
+                TRACE("Stopped parsing descriptors for sysfs device %s at byte %lu of %lu\n", entry.cFileName, i, length);
+            TRACE("Sysfs device %s: read %lu descriptor bytes, found %d %s descriptors (wanted interface %d)\n",
+                  entry.cFileName, length, seen - seen_before, xinput ? "XInput" : "Santroller", index);
+        }
     } while (!found && FindNextFileA(find, &entry));
+    if (!found && !matched_device)
+        TRACE("No sysfs USB device matched %04x:%04x and the requested serial\n", vid, pid);
     FindClose(find);
     return found;
 }
@@ -1473,7 +1540,7 @@ static void santroller2_apply_identity(struct CapsFlags *caps, uint8_t sub_type,
 
 // serial and sibling (how many devices with the same VID, PID and serial came before this one) pick the interface on
 // composite devices when we have to look at its USB descriptors
-static void dinput_fill_caps(struct CapsFlags *caps, long vidpid, uint16_t revision, hid_device *device, const wchar_t *serial, int sibling)
+static void dinput_fill_caps(struct CapsFlags *caps, long vidpid, uint16_t revision, hid_device *device, const wchar_t *serial, int sibling, const wchar_t *fallback_serial)
 {
     // over USB, Wine's SDL backend gives us bcdHID (0x0101, 0x0111) instead of the bcdDevice the device type is in.
     // Over Bluetooth the version is the PnP ID / Device ID version, which the firmware fills in like bcdDevice
@@ -1598,6 +1665,13 @@ static void dinput_fill_caps(struct CapsFlags *caps, long vidpid, uint16_t revis
         if (!identified && device && sysfs_read_identity(0x1209, 0x2883, serial, sibling, false, &sub_type, &capabilities)) {
             santroller2_apply_identity(caps, sub_type, capabilities);
             identified = true;
+        }
+        if (!identified && device && fallback_serial && sysfs_serial_is_unique(0x1209, 0x2883, fallback_serial)) {
+            TRACE("Trying heuristic Proton interface-index match with serial %ls\n", fallback_serial);
+            if (sysfs_read_identity(0x1209, 0x2883, fallback_serial, 0, false, &sub_type, &capabilities)) {
+                santroller2_apply_identity(caps, sub_type, capabilities);
+                identified = true;
+            }
         }
         // over Bluetooth there are no USB descriptors, but the PnP ID version is subtype << 8 | capabilities.
         // Over USB the version is bcdDevice (or bcdHID under Wine), which one of the above will have beaten
@@ -2146,6 +2220,108 @@ static bool sysfs_input_text(const char *event, const char *attribute, char *nam
     return true;
 }
 
+static void trace_input_identity(uint16_t vid, uint16_t pid)
+{
+    WIN32_FIND_DATAA entry;
+    HANDLE find = FindFirstFileA(SYSFS_INPUT "\\event*", &entry);
+    if (find == INVALID_HANDLE_VALUE)
+    {
+        TRACE("Unable to enumerate " SYSFS_INPUT " (%lu)\n", GetLastError());
+        return;
+    }
+
+    int matches = 0;
+    do
+    {
+        char value[1024];
+        if (!sysfs_input_text(entry.cFileName, "device\\id\\vendor", value, sizeof(value)) ||
+            strtoul(value, NULL, 16) != vid ||
+            !sysfs_input_text(entry.cFileName, "device\\id\\product", value, sizeof(value)) ||
+            strtoul(value, NULL, 16) != pid)
+            continue;
+
+        matches++;
+        TRACE("Linux input candidate %s for %04x:%04x (not necessarily this Wine device)\n",
+              entry.cFileName, vid, pid);
+        const char *attributes[] = {"device\\name", "device\\uniq", "device\\phys", "device\\device\\uevent"};
+        for (size_t i = 0; i < sizeof(attributes) / sizeof(attributes[0]); i++)
+        {
+            if (sysfs_input_text(entry.cFileName, attributes[i], value, sizeof(value)))
+                TRACE("  %s: %s\n", attributes[i], value);
+            else
+                TRACE("  %s: unavailable\n", attributes[i]);
+        }
+    } while (FindNextFileA(find, &entry));
+    FindClose(find);
+    if (!matches)
+        TRACE("No Linux input devices matched %04x:%04x\n", vid, pid);
+}
+
+static void trace_wine_device_ancestry(const char *path)
+{
+    HDEVINFO devices = SetupDiCreateDeviceInfoList(NULL, NULL);
+    if (devices == INVALID_HANDLE_VALUE)
+    {
+        TRACE("Unable to create device info list (%lu)\n", GetLastError());
+        return;
+    }
+
+    SP_DEVICE_INTERFACE_DATA iface = {0};
+    iface.cbSize = sizeof(iface);
+    if (!SetupDiOpenDeviceInterfaceA(devices, path, 0, &iface))
+    {
+        TRACE("Unable to open device interface %s (%lu)\n", path, GetLastError());
+        SetupDiDestroyDeviceInfoList(devices);
+        return;
+    }
+
+    DWORD size = 0;
+    if (!SetupDiGetDeviceInterfaceDetailA(devices, &iface, NULL, 0, &size, NULL) &&
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+    {
+        TRACE("Unable to get device interface detail size (%lu)\n", GetLastError());
+        SetupDiDestroyDeviceInfoList(devices);
+        return;
+    }
+    SP_DEVICE_INTERFACE_DETAIL_DATA_A *detail = malloc(size);
+    if (!detail)
+    {
+        TRACE("Unable to allocate %lu bytes for device interface detail\n", size);
+        SetupDiDestroyDeviceInfoList(devices);
+        return;
+    }
+    detail->cbSize = sizeof(*detail);
+    SP_DEVINFO_DATA info = {0};
+    info.cbSize = sizeof(info);
+    if (!SetupDiGetDeviceInterfaceDetailA(devices, &iface, detail, size, NULL, &info))
+        TRACE("Unable to get device interface devnode (%lu)\n", GetLastError());
+    else
+    {
+        DEVINST node = info.DevInst, parent;
+        CONFIGRET result;
+        char id[MAX_DEVICE_ID_LEN];
+        for (;;)
+        {
+            result = CM_Get_Device_IDA(node, id, sizeof(id), 0);
+            if (result != CR_SUCCESS)
+            {
+                TRACE("Unable to read devnode ID (CONFIGRET %lu)\n", (unsigned long)result);
+                break;
+            }
+            TRACE("Wine devnode: %s\n", id);
+            result = CM_Get_Parent(&parent, node, 0);
+            if (result != CR_SUCCESS)
+            {
+                TRACE("End of devnode ancestry (CONFIGRET %lu)\n", (unsigned long)result);
+                break;
+            }
+            node = parent;
+        }
+    }
+    free(detail);
+    SetupDiDestroyDeviceInfoList(devices);
+}
+
 static unsigned __stdcall wii_accel_thread(void *argument)
 {
     struct wii_accel_reader *reader = argument;
@@ -2283,6 +2459,81 @@ static int wine_bus_index(const char *path)
 // the whole enumeration, so print_device can rank a device against the others like it
 static struct hid_device_info *enumeration_head;
 
+struct proton_interface_identity
+{
+    unsigned int interface_number, version, uid, index;
+    bool synthetic_serial;
+};
+
+static bool proton_interface_identity(const struct hid_device_info *device, struct proton_interface_identity *identity)
+{
+    if (!device->path || !device->serial_number || !device->serial_number[0])
+        return false;
+    const char *path = strstr(device->path, "HID#VID_");
+    if (!path)
+        return false;
+    unsigned int vid, pid, gamepad;
+    char serial[128], expected[32];
+    int end = 0;
+    if (sscanf(path, "HID#VID_%4x&PID_%4x&MI_%2x#%u&%127[^&]&%x&%u&%u#{%n",
+               &vid, &pid, &identity->interface_number, &identity->version, serial, &identity->uid,
+               &identity->index, &gamepad, &end) != 8 || !end ||
+        vid != device->vendor_id || pid != device->product_id || identity->interface_number > 0xff ||
+        identity->index > 0xffff)
+        return false;
+    wchar_t wide_serial[128];
+    if (!MultiByteToWideChar(CP_ACP, 0, serial, -1, wide_serial, 128) ||
+        _wcsicmp(wide_serial, device->serial_number) != 0)
+        return false;
+    snprintf(expected, sizeof(expected), "%04x%08x%04x%04x",
+             identity->index, identity->interface_number, pid, vid);
+    identity->synthetic_serial = strcasecmp(serial, expected) == 0;
+    return true;
+}
+
+static const wchar_t *proton_santroller_fallback_serial(const struct hid_device_info *device)
+{
+    struct proton_interface_identity gamepad;
+    if (!proton_interface_identity(device, &gamepad) || gamepad.interface_number != 0 || !gamepad.synthetic_serial)
+        return NULL;
+
+    const wchar_t *serial = NULL;
+    int configs = 0, gamepads = 0;
+    for (const struct hid_device_info *other = enumeration_head; other; other = other->next)
+    {
+        if (other->vendor_id != device->vendor_id || other->product_id != device->product_id)
+            continue;
+        struct proton_interface_identity candidate;
+        if (!proton_interface_identity(other, &candidate) ||
+            candidate.version != gamepad.version || candidate.uid != gamepad.uid || candidate.index != gamepad.index)
+            continue;
+        if (candidate.interface_number == 0 && other->usage_page == HID_USAGE_PAGE_GENERIC &&
+            (other->usage == HID_USAGE_GENERIC_JOYSTICK || other->usage == HID_USAGE_GENERIC_GAMEPAD))
+            gamepads++;
+        if (candidate.interface_number != 1 || candidate.synthetic_serial || other->usage_page < 0xff00)
+            continue;
+        if ((device->manufacturer_string && device->manufacturer_string[0] &&
+             other->manufacturer_string && other->manufacturer_string[0] &&
+             _wcsicmp(device->manufacturer_string, other->manufacturer_string)) ||
+            (device->product_string && device->product_string[0] &&
+             other->product_string && other->product_string[0] &&
+             _wcsicmp(device->product_string, other->product_string)))
+        {
+            TRACE("Rejecting Proton interface index %u: gamepad and config names differ\n", gamepad.index);
+            continue;
+        }
+        serial = other->serial_number;
+        configs++;
+    }
+    if (configs != 1 || gamepads != 1)
+    {
+        TRACE("Cannot pair Proton interface index %u: %d gamepads and %d matching config interfaces\n",
+              gamepad.index, gamepads, configs);
+        return NULL;
+    }
+    return serial;
+}
+
 void print_device(struct hid_device_info *cur_dev)
 {
     printf("Device Found\n  type: %04hx %04hx\n  path: %s\n  serial_number: %ls", cur_dev->vendor_id, cur_dev->product_id, cur_dev->path, cur_dev->serial_number);
@@ -2313,6 +2564,7 @@ void print_device(struct hid_device_info *cur_dev)
     }
     if (IsWine() && cur_dev->vendor_id == 0x1209 && cur_dev->product_id == 0x2883)
     {
+        trace_input_identity(cur_dev->vendor_id, cur_dev->product_id);
         // the enumeration order has nothing to do with the interfaces, rank by Wine's own numbering instead
         int own = wine_bus_index(cur_dev->path);
         if (own != INT_MAX)
@@ -2328,8 +2580,11 @@ void print_device(struct hid_device_info *cur_dev)
         }
         TRACE("Santroller 2 is Wine device %d, interface %d\n", own, sibling);
     }
+    const wchar_t *fallback_serial = NULL;
+    if (IsWine() && cur_dev->vendor_id == 0x1209 && cur_dev->product_id == 0x2883)
+        fallback_serial = proton_santroller_fallback_serial(cur_dev);
     dinput_fill_caps(&controllers[dinput.mapped].caps, MAKELONG(cur_dev->vendor_id, cur_dev->product_id), cur_dev->release_number, device,
-                     controllers[dinput.mapped].serial, sibling);
+                     controllers[dinput.mapped].serial, sibling, fallback_serial);
     if (controllers[dinput.mapped].caps.console_type == linux_sdl && strstr(cur_dev->path, "IG_") &&
         cur_dev->vendor_id == 0x1209 && cur_dev->product_id == 0x2883)
     {
@@ -2431,6 +2686,18 @@ static bool wine_read_directly(uint16_t vid, uint16_t pid)
 void print_devices_with_descriptor(struct hid_device_info *cur_dev)
 {
     enumeration_head = cur_dev;
+    if (IsWine())
+    {
+        for (struct hid_device_info *device = cur_dev; device; device = device->next)
+        {
+            if (device->vendor_id != 0x1209 || device->product_id != 0x2883)
+                continue;
+            TRACE("Santroller HID interface: path=%s serial=%ls interface=%d usage=0x%hx page=0x%hx bus=%u\n",
+                  device->path, device->serial_number ? device->serial_number : L"",
+                  device->interface_number, device->usage, device->usage_page, (unsigned)device->bus_type);
+            trace_wine_device_ancestry(device->path);
+        }
+    }
     for (; cur_dev; cur_dev = cur_dev->next)
     {
         bool wii = is_wii_remote(cur_dev->vendor_id, cur_dev->product_id);
@@ -4181,7 +4448,7 @@ static void dinput_start(void)
                     }
                     controllers[dinput.mapped].xinput_index = i;
                     controllers[dinput.mapped].connected = TRUE;
-                    dinput_fill_caps(&controllers[dinput.mapped].caps, MAKELONG(caps2.VendorId, caps2.ProductId), caps2.VersionNumber, NULL, NULL, sibling);
+                    dinput_fill_caps(&controllers[dinput.mapped].caps, MAKELONG(caps2.VendorId, caps2.ProductId), caps2.VersionNumber, NULL, NULL, sibling, NULL);
                     // Wine's XInput calls everything a gamepad, the real subtype is in the XInput vendor descriptor
                     uint8_t descriptor_subtype, descriptor_capabilities;
                     if (caps2.Capabilities.SubType == XINPUT_DEVSUBTYPE_GAMEPAD &&
