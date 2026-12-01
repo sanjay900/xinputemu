@@ -171,6 +171,58 @@ int main(void)
                            XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_A |
                            XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_LEFT_SHOULDER));
 
+    // 4. Wii accelerometer 16-byte compat events (32-bit Wine/Proton) and tilt orientation
+    uint8_t ev16[16 * 3] = {0}; // 48 bytes (divisible by both 16 and 24!)
+    uint32_t sec = 1796154757u, usec = 123456u;
+    uint16_t ev_abs = 3, ev_syn = 0, abs_rx = 3, abs_ry = 4, abs_rz = 5, syn_rep = 0;
+    int32_t val;
+    // Event 0: ABS_RX = 34 (tilted ~70 deg up: x=34, y=-94, z=0)
+    memcpy(ev16 + 0, &sec, 4); memcpy(ev16 + 4, &usec, 4);
+    memcpy(ev16 + 8, &ev_abs, 2); memcpy(ev16 + 10, &abs_rx, 2);
+    val = 34; memcpy(ev16 + 12, &val, 4);
+    // Event 1: ABS_RY = -94
+    memcpy(ev16 + 16, &sec, 4); memcpy(ev16 + 20, &usec, 4);
+    memcpy(ev16 + 24, &ev_abs, 2); memcpy(ev16 + 26, &abs_ry, 2);
+    val = -94; memcpy(ev16 + 28, &val, 4);
+    // Event 2: SYN_REPORT
+    memcpy(ev16 + 32, &sec, 4); memcpy(ev16 + 36, &usec, 4);
+    memcpy(ev16 + 40, &ev_syn, 2); memcpy(ev16 + 42, &syn_rep, 2);
+
+    int ax = 0, ay = 0, az = 0;
+    DWORD stride = 0;
+    assert(wii_accel_parse_events(ev16, sizeof(ev16), &stride, &ax, &ay, &az) == 16);
+    assert(stride == 16 && ax == 34 && ay == -94 && az == 0);
+    assert(wii_accel_tilt(ax, ay, az) == 32767);
+
+    // 5. Wii accelerometer 24-byte events (64-bit / WoW64 Wine/Proton)
+    uint8_t ev24[24 * 4] = {0};
+    uint64_t sec64 = 1796154757ull, usec64 = 654321ull;
+    // Held flat against chest (right-handed): x=100, y=0, z=0 -> tilt=0
+    memcpy(ev24 + 0, &sec64, 8); memcpy(ev24 + 8, &usec64, 8);
+    memcpy(ev24 + 16, &ev_abs, 2); memcpy(ev24 + 18, &abs_rx, 2);
+    val = 100; memcpy(ev24 + 20, &val, 4);
+    memcpy(ev24 + 24, &sec64, 8); memcpy(ev24 + 32, &usec64, 8);
+    memcpy(ev24 + 40, &ev_abs, 2); memcpy(ev24 + 42, &abs_ry, 2);
+    val = 0; memcpy(ev24 + 44, &val, 4);
+    memcpy(ev24 + 48, &sec64, 8); memcpy(ev24 + 56, &usec64, 8);
+    memcpy(ev24 + 64, &ev_abs, 2); memcpy(ev24 + 66, &abs_rz, 2);
+    val = 0; memcpy(ev24 + 68, &val, 4);
+    memcpy(ev24 + 72, &sec64, 8); memcpy(ev24 + 80, &usec64, 8);
+    memcpy(ev24 + 88, &ev_syn, 2); memcpy(ev24 + 90, &syn_rep, 2);
+
+    ax = ay = az = 0;
+    stride = 0;
+    assert(wii_accel_parse_events(ev24, sizeof(ev24), &stride, &ax, &ay, &az) == 24);
+    assert(stride == 24 && ax == 100 && ay == 0 && az == 0);
+    assert(wii_accel_tilt(ax, ay, az) == 0);
+
+    // Other orientations: left-handed flat, flat on table, neck down, neck straight up
+    assert(wii_accel_tilt(-100, 0, 0) == 0);
+    assert(wii_accel_tilt(0, 0, 100) == 0);
+    assert(wii_accel_tilt(0, 100, 0) == 0);
+    assert(wii_accel_tilt(0, -100, 0) == 32767);
+    assert(wii_accel_tilt(50, -87, 0) > 27000); // ~60 degrees
+
     puts("Wii / Wine SDL descriptor and report parsing tests passed");
     return 0;
 }

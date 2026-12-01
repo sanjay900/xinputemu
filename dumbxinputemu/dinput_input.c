@@ -2504,31 +2504,130 @@ static void trace_wine_device_ancestry(const char *path)
     SetupDiDestroyDeviceInfoList(devices);
 }
 
+// Inside a Wii guitar the remote sits sideways with its IR nose pointing toward the neck:
+// neck horizontal (at any roll angle, right-handed or left-handed, front or back mounted) reads y ~ 0 and hypot(x, z) ~ 1g;
+// tilting the neck up sends y toward -1g and hypot(x, z) toward 0. 0 - 70 degrees maps to 0 - 32767.
+static int wii_accel_tilt(int x, int y, int z)
+{
+    if (x == 0 && y == 0 && z == 0)
+        return 0;
+    const float max_angle = (float)(70.0 * M_PI / 180.0);
+    float angle = atan2f((float)-y, hypotf((float)x, (float)z));
+    if (angle <= 0.0f)
+        return 0;
+    if (angle >= max_angle)
+        return 32767;
+    return (int)(angle / max_angle * 32767.0f);
+}
+
+static bool wii_accel_events_match_size(const uint8_t *events, DWORD read, DWORD event_size)
+{
+    if (read == 0 || (read % event_size) != 0)
+        return false;
+    DWORD header = event_size - 8;
+    for (DWORD i = 0; i < read; i += event_size)
+    {
+        if (event_size == 24)
+        {
+            uint32_t sec_hi, usec_lo, usec_hi;
+            memcpy(&sec_hi, events + i + 4, 4);
+            memcpy(&usec_lo, events + i + 8, 4);
+            memcpy(&usec_hi, events + i + 12, 4);
+            if (sec_hi != 0 || usec_hi != 0 || usec_lo >= 1000000)
+                return false;
+        }
+        else
+        {
+            uint32_t usec;
+            memcpy(&usec, events + i + 4, 4);
+            if (usec >= 1000000)
+                return false;
+        }
+        uint16_t type, code;
+        int32_t value;
+        memcpy(&type, events + i + header, 2);
+        memcpy(&code, events + i + header + 2, 2);
+        memcpy(&value, events + i + header + 4, 4);
+        if (type == 0 /* EV_SYN */)
+        {
+            if (code > 3)
+                return false;
+        }
+        else if (type == 3 /* EV_ABS */)
+        {
+            if (code != 3 && code != 4 && code != 5)
+                return false;
+            if (value < -1024 || value > 1024)
+                return false;
+        }
+        else
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Linux evdev hands 16-byte compat input_event records to 32-bit Wine/Proton processes and 24-byte ones to 64-bit / WoW64.
+static DWORD wii_accel_parse_events(const uint8_t *events, DWORD read, DWORD *event_size, int *x, int *y, int *z)
+{
+    DWORD stride = *event_size;
+    if (!stride)
+    {
+        bool match24 = wii_accel_events_match_size(events, read, 24);
+        bool match16 = wii_accel_events_match_size(events, read, 16);
+        if (match24 && !match16)
+            stride = 24;
+        else if (match16 && !match24)
+            stride = 16;
+        else if (match24 && match16)
+            stride = sizeof(void *) == 8 ? 24 : 16;
+        else
+            return 0;
+        *event_size = stride;
+    }
+    DWORD header = stride - 8;
+    for (DWORD i = 0; i + stride <= read; i += stride)
+    {
+        uint16_t type, code;
+        int32_t value;
+        memcpy(&type, events + i + header, 2);
+        memcpy(&code, events + i + header + 2, 2);
+        memcpy(&value, events + i + header + 4, 4);
+        if (type != 3 /* EV_ABS */)
+            continue;
+        if (code == 3 /* ABS_RX */)
+            *x = value;
+        else if (code == 4 /* ABS_RY */)
+            *y = value;
+        else if (code == 5 /* ABS_RZ */)
+            *z = value;
+    }
+    return stride;
+}
+
 static unsigned __stdcall wii_accel_thread(void *argument)
 {
     struct wii_accel_reader *reader = argument;
-    int x = 0, z = WII_ACCEL_SCALE;
+    int x = 0, y = 0, z = 0;
+    DWORD event_size = 0;
+    bool logged = false;
     for (;;)
     {
-        // struct input_event, as the 64 bit kernel hands it to Wine's unix side: timeval, u16 type, u16 code, s32 value
+        // 768 bytes is a multiple of both 16-byte (32-bit compat) and 24-byte (64-bit) struct input_event
         uint8_t events[24 * 32];
         DWORD read = 0;
         if (!ReadFile(reader->file, events, sizeof(events), &read, NULL) || !read)
             break;
-        for (DWORD i = 0; i + 24 <= read; i += 24)
+        if (!wii_accel_parse_events(events, read, &event_size, &x, &y, &z))
+            continue;
+        int tilt = wii_accel_tilt(x, y, z);
+        if (!logged)
         {
-            uint16_t type = *(uint16_t *)(events + i + 16), code = *(uint16_t *)(events + i + 18);
-            int32_t value = *(int32_t *)(events + i + 20);
-            if (type != 3 /* EV_ABS */)
-                continue;
-            if (code == 3 /* ABS_RX */)
-                x = value;
-            if (code == 5 /* ABS_RZ */)
-                z = value;
+            TRACE("Wii accelerometer active (%lu-byte events, initial xyz=%d,%d,%d -> tilt=%d)\n",
+                  (unsigned long)event_size, x, y, z, tilt);
+            logged = true;
         }
-        // flat it reads x ~ 0, z ~ 1g; with the neck pointing up x heads to -1g and z to 0. 0 - 90 degrees is 0 - 32767
-        float angle = atan2f((float)-x, (float)z);
-        int tilt = angle <= 0 ? 0 : angle >= (float)M_PI_2 ? 32767 : (int)(angle / (float)M_PI_2 * 32767);
         InterlockedExchange(&reader->controller->wii_tilt, tilt);
     }
     TRACE("Wii accelerometer stopped (%lu)\n", GetLastError());
