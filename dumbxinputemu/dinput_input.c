@@ -15,6 +15,7 @@
 #include "raphnet_reports.h"
 #include <pthread.h>
 #include <limits.h>
+#include <math.h>
 #include <winreg.h>
 #include <cfgmgr32.h>
 typedef enum
@@ -44,7 +45,9 @@ typedef enum
     santroller_2,
     linux_sdl,
     xbox_one,
-    generic_hid
+    generic_hid,
+    // a Wii remote extension read through hid-wiimote and Wine's SDL backend
+    wii_linux
 } console_type_t;
 #define DIRECTINPUT_VERSION 0x0800
 #define DEBUG
@@ -154,7 +157,7 @@ struct CapsFlags
     BOOL wireless, jedi, pov, windows, macos, sdl, ps2needschecking, ps3thirdparty, dpad_as_buttons, y_axis_inverted;
     // a gamepad Wine built from an SDL game controller, in the layout its own XInput reads
     BOOL wine_gamepad;
-    int axes, buttons, subtype;
+    int axes, buttons, hats, subtype;
     uint16_t vid, pid;
     device_type_t device_type;
     console_type_t console_type;
@@ -174,6 +177,8 @@ static struct ControllerMap
     uint8_t gip_last_sequence;
     struct GenericHid *generic;
     wchar_t serial[128];
+    // tilt of a Wii guitar, from the remote's accelerometer
+    volatile LONG wii_tilt;
 } controllers[XUSER_MAX_COUNT];
 
 static struct
@@ -376,10 +381,11 @@ static bool IsVendorHidRaw(uint16_t vid)
     return false;
 }
 
-static void parse_wine_sdl_descriptor(hid_device *device, int *out_axes, int *out_buttons, BOOL *out_pov)
+static void parse_wine_sdl_descriptor(hid_device *device, int *out_axes, int *out_buttons, int *out_hats, BOOL *out_pov)
 {
     *out_axes = 4;
     *out_pov = TRUE;
+    *out_hats = 1;
     *out_buttons = 13;
     uint8_t desc[512];
     int len = hid_get_report_descriptor(device, desc, sizeof(desc));
@@ -419,6 +425,7 @@ static void parse_wine_sdl_descriptor(hid_device *device, int *out_axes, int *ou
 
     if (axes > 0) *out_axes = axes;
     *out_pov = (hats > 0);
+    *out_hats = hats;
     if (buttons > 0) *out_buttons = buttons;
 }
 
@@ -1709,23 +1716,6 @@ static void dinput_fill_caps(struct CapsFlags *caps, long vidpid, uint16_t revis
         caps->console_type = ps3;
         caps->subtype = XINPUT_DEVSUBTYPE_TURNTABLE;
     }
-    if (vidpid == MAKELONG(0x057e, 0x0306))
-    {
-        TRACE("Wii controller detected!\n");
-        // if (strcmp(instance->tszProductName, "Nintendo Wii Remote Guitar") == 0)
-        // {
-        //     printf("found wii guitar\r\n");
-        //     caps->wiighlinux = true;
-        //     caps->subtype = XINPUT_DEVSUBTYPE_GUITAR_ALTERNATE;
-        // }
-        // // only care about the guitar peripheral
-        // if (strcmp(instance->tszProductName, "Nintendo Wii Remote") == 0)
-        // {
-        //     printf("found wii remote, ignoring\r\n");
-        //     return FALSE;
-        // }
-    }
-
     TRACE("vidpid: %08x\n", vidpid);
     // only force wireless adapters to act as guitars on linux
     for (i = 0; i < sizeof(wireless_products) / sizeof(wireless_products[0]); i++)
@@ -1902,9 +1892,9 @@ static void dinput_fill_caps(struct CapsFlags *caps, long vidpid, uint16_t revis
     if (device && !IsVendorHidRaw(LOWORD(vidpid)))
     {
         caps->console_type = linux_sdl;
-        parse_wine_sdl_descriptor(device, &caps->axes, &caps->buttons, &caps->pov);
-        TRACE("Configured device %08lx as linux_sdl (axes: %d, buttons: %d, hat: %d)\n",
-              vidpid, caps->axes, caps->buttons, caps->pov);
+        parse_wine_sdl_descriptor(device, &caps->axes, &caps->buttons, &caps->hats, &caps->pov);
+        TRACE("Configured device %08lx as linux_sdl (axes: %d, buttons: %d, hats: %d)\n",
+              vidpid, caps->axes, caps->buttons, caps->hats);
     }
     else if (device && caps->console_type == xinput)
     {
@@ -1916,6 +1906,341 @@ static void dinput_fill_caps(struct CapsFlags *caps, long vidpid, uint16_t revis
             caps->device_type = gamepad;
             caps->subtype = XINPUT_DEVSUBTYPE_GAMEPAD;
             TRACE("Unrecognised HID device %08lx, treating it as a generic gamepad\n", vidpid);
+        }
+    }
+}
+
+#define WII_REMOTE_NAME L"Nintendo Wii Remote"
+
+static bool is_wii_remote(uint16_t vid, uint16_t pid)
+{
+    return vid == 0x057e && (pid == 0x0306 || pid == 0x0330);
+}
+
+// On Linux hid-wiimote gives the remote, its sensors and whatever is plugged into it an input device each, all with the
+// remote's VID / PID, and Wine's SDL backend makes a HID device of each one that SDL sees as a joystick. Only the names
+// tell them apart. Returns whether this is an instrument we know how to read.
+static bool wii_instrument_type(const wchar_t *product, device_type_t *type)
+{
+    if (!product)
+        return false;
+    if (!wcscmp(product, WII_REMOTE_NAME L" Guitar"))
+    {
+        *type = gh_guitar;
+        return true;
+    }
+    if (!wcscmp(product, WII_REMOTE_NAME L" Drums"))
+    {
+        *type = gh_drum;
+        return true;
+    }
+    return false;
+}
+
+// The remote itself, its IR camera, Motion Plus, Nunchuk and so on aren't any use as a controller here. Classic and Pro
+// controllers are left alone, SDL knows them as gamepads.
+static bool wii_part_ignored(const wchar_t *product)
+{
+    device_type_t type;
+    if (!product || wcsncmp(product, WII_REMOTE_NAME, wcslen(WII_REMOTE_NAME)) || wii_instrument_type(product, &type))
+        return false;
+    return wcscmp(product, WII_REMOTE_NAME L" Classic Controller") && wcscmp(product, WII_REMOTE_NAME L" Pro Controller");
+}
+
+// How many Wii instruments Wine has, so the remotes they are plugged into can be left out of XInput
+static int count_wii_instruments(void)
+{
+    int count = 0;
+    hid_init();
+    struct hid_device_info *devs = hid_enumerate(0x057e, 0);
+    for (struct hid_device_info *cur_dev = devs; cur_dev; cur_dev = cur_dev->next)
+    {
+        device_type_t type;
+        if (is_wii_remote(cur_dev->vendor_id, cur_dev->product_id) && wii_instrument_type(cur_dev->product_string, &type))
+            count++;
+    }
+    hid_free_enumeration(devs);
+    return count;
+}
+
+// SDL scales an evdev axis from its min..max to -32768..32767, undo that to get what the extension sent
+static int wii_unscale_axis(int16_t value, int max)
+{
+    return ((value + 32768) * max + 32767) / 65535;
+}
+
+// The touchbar on Wii World Tour / GH5 guitars reports 0x0F when untouched, as a 5 bit number running from green to orange
+static int16_t wii_slider_to_xinput(int raw)
+{
+    if (raw == 0x0F)
+        return 0;
+    if (raw <= 0x05)
+        return (int16_t)0x9495; // G
+    if (raw <= 0x08)
+        return (int16_t)0xAFB0; // GR
+    if (raw <= 0x0B)
+        return (int16_t)0xCCCD; // R
+    if (raw <= 0x0E)
+        return (int16_t)0xE5E6; // RY
+    if (raw <= 0x13)
+        return 0x1A1A; // Y
+    if (raw <= 0x16)
+        return 0x2F2F; // YB
+    if (raw <= 0x19)
+        return 0x4949; // B
+    if (raw <= 0x1C)
+        return 0x6666; // BO
+    return 0x7F7F;     // O
+}
+
+#define WII_STICK_THRESHOLD 16384
+
+// What a Wii instrument reports, whichever way Wine hands it to us
+struct wii_input
+{
+    int16_t stick_x, stick_y;
+    int touchbar, whammy; // raw values the extension sent
+    uint32_t buttons;     // SDL's button order
+    uint8_t hats[4];      // HID hat values, 0 for centred
+    int hat_count;
+};
+
+// Wine's report for an SDL joystick is the report ID, an int16 per axis, the hats at 4 bits each, then the buttons
+static bool wii_parse_sdl_joystick(const struct CapsFlags *caps, const uint8_t *data, int size, struct wii_input *input)
+{
+    int hat_offset = 1 + caps->axes * 2;
+    int button_offset = hat_offset + (caps->hats + 1) / 2;
+    if (caps->axes < 2 || size < button_offset + (caps->buttons + 7) / 8)
+        return false;
+    const int16_t *axes = (const int16_t *)(data + 1);
+    input->stick_x = axes[0];
+    input->stick_y = axes[1];
+    input->touchbar = caps->axes > 2 ? wii_unscale_axis(axes[2], 0x1F) : 0x0F;
+    input->whammy = caps->axes > 3 ? wii_unscale_axis(axes[3], 0x0F) : 0;
+    for (int i = 0; i < caps->buttons && i < 32; i++)
+        if (data[button_offset + i / 8] & (1 << (i % 8)))
+            input->buttons |= 1u << i;
+    input->hat_count = caps->hats > 4 ? 4 : caps->hats;
+    for (int i = 0; i < input->hat_count; i++)
+        input->hats[i] = (data[hat_offset + i / 2] >> ((i % 2) * 4)) & 0x0F;
+    return true;
+}
+
+// Wine keys its devices on VID / PID and an index, so if one of the remote's parts was ever a gamepad in that slot it keeps
+// Wine's XInput driver, which turns it into lx, ly, rx, ry (0 - 65535, Y flipped), Z - Rz as a trigger word, the first 10
+// buttons and only the first hat
+static bool wii_parse_wine_gamepad(const uint8_t *data, int size, struct wii_input *input)
+{
+    if (size == 15)
+    {
+        data++;
+        size--;
+    }
+    if (size < 12)
+        return false;
+    const uint16_t *words = (const uint16_t *)data;
+    input->stick_x = (int16_t)(words[0] - 32768);
+    input->stick_y = (int16_t)(32767 - words[1]);
+    // Z (the touchbar) went in at 0 - 255
+    int z = ((int)words[4] - 0x8000) / 128;
+    input->touchbar = (z * 0x1F + 127) / 255;
+    input->whammy = (words[2] * 0x0F + 32767) / 65535;
+    input->buttons = words[5] & 0x3FF;
+    input->hats[0] = (words[5] >> 10) & 0x0F;
+    input->hat_count = 1;
+    return true;
+}
+
+// SDL numbers buttons from BTN_JOYSTICK up first, so hid-wiimote's minus (BTN_SELECT) and plus (BTN_START) come first
+static void wii_linux_update(struct ControllerMap *controller, const uint8_t *data, int size, XINPUT_GAMEPAD *gamepad)
+{
+    struct wii_input input = {0};
+    if (!(controller->caps.wine_gamepad ? wii_parse_wine_gamepad(data, size, &input)
+                                        : wii_parse_sdl_joystick(&controller->caps, data, size, &input)))
+        return;
+
+    if (input.buttons & (1 << 0))
+        gamepad->wButtons |= XINPUT_GAMEPAD_BACK;
+    if (input.buttons & (1 << 1))
+        gamepad->wButtons |= XINPUT_GAMEPAD_START;
+    // the stick on the guitar / drums is for menus, up on it is a positive Y
+    if (input.stick_x < -WII_STICK_THRESHOLD)
+        gamepad->wButtons |= XINPUT_GAMEPAD_DPAD_LEFT;
+    if (input.stick_x > WII_STICK_THRESHOLD)
+        gamepad->wButtons |= XINPUT_GAMEPAD_DPAD_RIGHT;
+
+    switch (controller->caps.device_type)
+    {
+    case gh_guitar:
+    {
+        // axes: stick X, stick Y, touchbar, whammy. buttons: minus, plus, strum up, strum down, G, R, Y, B, O
+        static const WORD frets[] = {XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_Y, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_LEFT_SHOULDER};
+        if (input.buttons & (1 << 2))
+            gamepad->wButtons |= XINPUT_GAMEPAD_DPAD_UP;
+        if (input.buttons & (1 << 3))
+            gamepad->wButtons |= XINPUT_GAMEPAD_DPAD_DOWN;
+        for (int i = 0; i < 5; i++)
+            if (input.buttons & (1 << (4 + i)))
+                gamepad->wButtons |= frets[i];
+        gamepad->sThumbLX = wii_slider_to_xinput(input.touchbar);
+        // hid-wiimote says 0 - 15, but the whammy only gets about 10 above where it rests
+        int whammy = input.whammy * 65534 / 10 - 32767;
+        gamepad->sThumbRX = whammy > 32767 ? 32767 : whammy;
+        gamepad->sThumbRY = (SHORT)controller->wii_tilt;
+        break;
+    }
+    case gh_drum:
+    {
+        // hats (pressure, any positive value is a hit): red / blue, green, yellow / orange, bass / hi-hat
+        if (input.stick_y > WII_STICK_THRESHOLD)
+            gamepad->wButtons |= XINPUT_GAMEPAD_DPAD_UP;
+        if (input.stick_y < -WII_STICK_THRESHOLD)
+            gamepad->wButtons |= XINPUT_GAMEPAD_DPAD_DOWN;
+        static const WORD pads[4][2] = {
+            {XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_X},
+            {XINPUT_GAMEPAD_A, 0},
+            {XINPUT_GAMEPAD_Y, XINPUT_GAMEPAD_RIGHT_SHOULDER},
+            {XINPUT_GAMEPAD_LEFT_SHOULDER, 0},
+        };
+        for (int i = 0; i < input.hat_count; i++)
+        {
+            if (input.hats[i] >= 2 && input.hats[i] <= 4) // right
+                gamepad->wButtons |= pads[i][0];
+            if (input.hats[i] >= 4 && input.hats[i] <= 6) // down
+                gamepad->wButtons |= pads[i][1];
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+// The remote's accelerometer is an input device of its own that SDL leaves out, but hid-wiimote lets the logged in user
+// read it, and Wine maps / to Z:. Its parent is the remote's HID device, which the instrument shares.
+#define SYSFS_INPUT "Z:\\sys\\class\\input"
+#define WII_ACCEL_SCALE 100 // about 1g
+
+struct wii_accel_reader
+{
+    HANDLE file;
+    struct ControllerMap *controller;
+};
+
+// reads a text attribute of an input device, relative to Z:\sys\class\input\eventN
+static bool sysfs_input_text(const char *event, const char *attribute, char *name, DWORD size)
+{
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), SYSFS_INPUT "\\%s\\%s", event, attribute);
+    HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD read = 0;
+    BOOL ok = ReadFile(file, name, size - 1, &read, NULL);
+    CloseHandle(file);
+    if (!ok)
+        return false;
+    while (read && (name[read - 1] == '\n' || name[read - 1] == '\r'))
+        read--;
+    name[read] = '\0';
+    return true;
+}
+
+static unsigned __stdcall wii_accel_thread(void *argument)
+{
+    struct wii_accel_reader *reader = argument;
+    int x = 0, z = WII_ACCEL_SCALE;
+    for (;;)
+    {
+        // struct input_event, as the 64 bit kernel hands it to Wine's unix side: timeval, u16 type, u16 code, s32 value
+        uint8_t events[24 * 32];
+        DWORD read = 0;
+        if (!ReadFile(reader->file, events, sizeof(events), &read, NULL) || !read)
+            break;
+        for (DWORD i = 0; i + 24 <= read; i += 24)
+        {
+            uint16_t type = *(uint16_t *)(events + i + 16), code = *(uint16_t *)(events + i + 18);
+            int32_t value = *(int32_t *)(events + i + 20);
+            if (type != 3 /* EV_ABS */)
+                continue;
+            if (code == 3 /* ABS_RX */)
+                x = value;
+            if (code == 5 /* ABS_RZ */)
+                z = value;
+        }
+        // flat it reads x ~ 0, z ~ 1g; with the neck pointing up x heads to -1g and z to 0. 0 - 90 degrees is 0 - 32767
+        float angle = atan2f((float)-x, (float)z);
+        int tilt = angle <= 0 ? 0 : angle >= (float)M_PI_2 ? 32767 : (int)(angle / (float)M_PI_2 * 32767);
+        InterlockedExchange(&reader->controller->wii_tilt, tilt);
+    }
+    TRACE("Wii accelerometer stopped (%lu)\n", GetLastError());
+    CloseHandle(reader->file);
+    free(reader);
+    return 0;
+}
+
+// Pairs each Wii guitar with the accelerometer of a remote that has a guitar in it, in the order Linux lists them
+static void wii_start_tilt(void)
+{
+    WIN32_FIND_DATAA entry;
+    HANDLE find = FindFirstFileA(SYSFS_INPUT "\\event*", &entry);
+    if (find == INVALID_HANDLE_VALUE)
+        return;
+    char accels[XUSER_MAX_COUNT][MAX_PATH], guitar_parents[XUSER_MAX_COUNT][MAX_PATH];
+    int accel_count = 0, guitar_count = 0;
+    do
+    {
+        char name[128];
+        if (!sysfs_input_text(entry.cFileName, "device\\name", name, sizeof(name)))
+            continue;
+        bool accel = !strcmp(name, "Nintendo Wii Remote Accelerometer");
+        bool guitar = !strcmp(name, "Nintendo Wii Remote Guitar");
+        if (!accel && !guitar)
+            continue;
+        // the remote's HID device, whose uevent has its Bluetooth address in HID_UNIQ
+        char parent[MAX_PATH];
+        if (!sysfs_input_text(entry.cFileName, "device\\device\\uevent", parent, sizeof(parent)))
+            continue;
+        if (accel && accel_count < XUSER_MAX_COUNT)
+        {
+            snprintf(accels[accel_count], MAX_PATH, "%s|%s", parent, entry.cFileName);
+            accel_count++;
+        }
+        if (guitar && guitar_count < XUSER_MAX_COUNT)
+            strcpy(guitar_parents[guitar_count++], parent);
+    } while (FindNextFileA(find, &entry));
+    FindClose(find);
+
+    int guitar = 0;
+    for (int i = 0; i < dinput.mapped; i++)
+    {
+        if (controllers[i].caps.console_type != wii_linux || controllers[i].caps.device_type != gh_guitar)
+            continue;
+        // the n-th guitar we found gets the accelerometer of the n-th remote with a guitar in it
+        for (; guitar < guitar_count; guitar++)
+        {
+            for (int j = 0; j < accel_count; j++)
+            {
+                char *split = strchr(accels[j], '|');
+                if (strncmp(accels[j], guitar_parents[guitar], split - accels[j]) || guitar_parents[guitar][split - accels[j]])
+                    continue;
+                char path[MAX_PATH];
+                snprintf(path, sizeof(path), "Z:\\dev\\input\\%s", split + 1);
+                HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+                if (file == INVALID_HANDLE_VALUE)
+                {
+                    TRACE("Unable to open %s for tilt (%lu)\n", path, GetLastError());
+                    break;
+                }
+                struct wii_accel_reader *reader = malloc(sizeof(*reader));
+                reader->file = file;
+                reader->controller = &controllers[i];
+                CloseHandle((HANDLE)_beginthreadex(NULL, 0, wii_accel_thread, reader, 0, NULL));
+                TRACE("Reading tilt for Wii guitar %d from %s\n", i, path);
+                break;
+            }
+            guitar++;
+            break;
         }
     }
 }
@@ -2012,6 +2337,18 @@ void print_device(struct hid_device_info *cur_dev)
         controllers[dinput.mapped].caps.console_type = generic_hid;
         controllers[dinput.mapped].caps.wine_gamepad = TRUE;
     }
+    device_type_t wii_type;
+    if (controllers[dinput.mapped].caps.console_type == linux_sdl && is_wii_remote(cur_dev->vendor_id, cur_dev->product_id) &&
+        wii_instrument_type(cur_dev->product_string, &wii_type))
+    {
+        controllers[dinput.mapped].caps.console_type = wii_linux;
+        controllers[dinput.mapped].caps.device_type = wii_type;
+        controllers[dinput.mapped].caps.subtype = wii_type == gh_drum ? XINPUT_DEVSUBTYPE_DRUM_KIT : XINPUT_DEVSUBTYPE_GUITAR_ALTERNATE;
+        // there's no hat, but strum is the dpad on a real guitar
+        controllers[dinput.mapped].caps.pov = TRUE;
+        controllers[dinput.mapped].caps.wine_gamepad = strstr(cur_dev->path, "IG_") != NULL;
+        TRACE("%ls detected!\n", cur_dev->product_string);
+    }
     if (controllers[dinput.mapped].caps.console_type == generic_hid && !generic_hid_open(&controllers[dinput.mapped], cur_dev->path))
     {
         TRACE("Unable to read %04hx:%04hx as a generic gamepad, it will not report any input\n", cur_dev->vendor_id, cur_dev->product_id);
@@ -2096,13 +2433,22 @@ void print_devices_with_descriptor(struct hid_device_info *cur_dev)
     enumeration_head = cur_dev;
     for (; cur_dev; cur_dev = cur_dev->next)
     {
-        if (strstr(cur_dev->path, "IG_") && !wine_read_directly(cur_dev->vendor_id, cur_dev->product_id))
+        bool wii = is_wii_remote(cur_dev->vendor_id, cur_dev->product_id);
+        device_type_t wii_type;
+        if (wii && wii_part_ignored(cur_dev->product_string))
+        {
+            printf("found %ls, skipping\n", cur_dev->product_string);
+            continue;
+        }
+        if (strstr(cur_dev->path, "IG_") && !wine_read_directly(cur_dev->vendor_id, cur_dev->product_id) &&
+            !(wii && wii_instrument_type(cur_dev->product_string, &wii_type)))
         {
             printf("found xinput, skipping\n");
             continue;
         }
         bool already_proxied = false;
-        for (int i = 0; i < dinput.mapped; i++)
+        // the remote shows up in XInput with the same VID / PID as what's plugged into it, which is a device of its own
+        for (int i = 0; i < dinput.mapped && !wii; i++)
         {
             if (controllers[i].connected && controllers[i].xinput_index != -1 &&
                 controllers[i].caps.vid == cur_dev->vendor_id && controllers[i].caps.pid == cur_dev->product_id)
@@ -3114,6 +3460,8 @@ static void dinput_update(int index)
             ps2_adapter_check(&controllers[index], data, size);
             generic_hid_update(controllers[index].generic, data, size, &gamepad_state);
         }
+        if (controllers[index].caps.console_type == wii_linux)
+            wii_linux_update(&controllers[index], data, size, &gamepad_state);
         if (controllers[index].caps.console_type == linux_sdl)
         {
             if (size >= 1 + caps.axes * 2)
@@ -3138,7 +3486,8 @@ static void dinput_update(int index)
                     left = (hat_val == 6 || hat_val == 7 || hat_val == 8);
                 }
 
-                int button_offset = hat_offset + (caps.pov ? 1 : 0);
+                // Wine packs hats as 4 bits each, two to a byte
+                int button_offset = hat_offset + (caps.hats + 1) / 2;
                 uint16_t btn_mask = 0;
                 if (size > button_offset)
                 {
@@ -3803,11 +4152,20 @@ static void dinput_start(void)
                 }
                 TRACE("Wine has %d xinput devices after %lums\n", last, GetTickCount() - start);
             }
+            // SDL knows the bare Wii remote as a gamepad, so it gets an XInput slot ahead of what's plugged into it, and
+            // Wine may have its XInput driver on the instrument too. The instruments are read as HID.
+            bool hide_wii_remotes = IsWine() && count_wii_instruments() > 0;
             for (int i = 0; i < 4; i++)
             {
                 XINPUT_CAPABILITIES_EX caps2;
                 if ((ProcXInputGetCapabilitiesEx)(1, i, 0, &caps2) != ERROR_DEVICE_NOT_CONNECTED)
                 {
+                    if (hide_wii_remotes && is_wii_remote(caps2.VendorId, caps2.ProductId))
+                    {
+                        TRACE("xinput vid: %04x, pid: %04x is part of a Wii remote with an instrument in it, reading the instrument as HID\n",
+                              caps2.VendorId, caps2.ProductId);
+                        continue;
+                    }
                     if (wine_read_directly(caps2.VendorId, caps2.ProductId))
                     {
                         TRACE("xinput vid: %04x, pid: %04x, reading it as HID instead\n", caps2.VendorId, caps2.ProductId);
@@ -3885,6 +4243,8 @@ static void dinput_start(void)
     devs = hid_enumerate(0x0, 0x0);
     print_devices_with_descriptor(devs);
     hid_free_enumeration(devs);
+    if (IsWine())
+        wii_start_tilt();
     hThread = (HANDLE)_beginthreadex(NULL, 0, &dinput_update_all, NULL, 0,
                                      &threadID);
     // Wine has no GIP driver
