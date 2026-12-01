@@ -17,10 +17,47 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Get runner image info
+        id: runner-image
+        run: |
+          echo "os=${ImageOS:-ubuntu}" >> "$GITHUB_OUTPUT"
+          echo "version=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache apt packages
+        id: apt-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/apt-archives
+          key: apt-mingw-v1-${{ steps.runner-image.outputs.os }}-${{ steps.runner-image.outputs.version }}
+          restore-keys: |
+            apt-mingw-v1-${{ steps.runner-image.outputs.os }}-
+
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y mingw-w64 make zip
+          PKGS=(
+            gcc-mingw-w64-i686-win32
+            gcc-mingw-w64-x86-64-win32
+            mingw-w64-i686-dev
+            mingw-w64-x86-64-dev
+            zip
+          )
+          if [ "${{ steps.apt-cache.outputs.cache-hit }}" = "true" ] && ls /tmp/apt-archives/*.deb >/dev/null 2>&1; then
+            if ! sudo dpkg -i /tmp/apt-archives/*.deb; then
+              sudo apt-get update
+              sudo apt-get install -f -y --no-install-recommends
+            fi
+          else
+            mkdir -p /tmp/apt-archives/partial
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              -o Dir::Cache::Archives=/tmp/apt-archives \
+              -o APT::Keep-Downloaded-Packages=true \
+              -o APT::Sandbox::User=root \
+              "${PKGS[@]}"
+            sudo apt-get autoclean -o Dir::Cache::Archives=/tmp/apt-archives
+            sudo rm -rf /tmp/apt-archives/lock /tmp/apt-archives/partial
+            sudo chown -R "$USER:$USER" /tmp/apt-archives
+          fi
 
       - name: Build
         run: make all
