@@ -223,6 +223,44 @@ int main(void)
     assert(wii_accel_tilt(0, -100, 0) == 32767);
     assert(wii_accel_tilt(50, -87, 0) > 27000); // ~60 degrees
 
+    // 6. Raphnet config interface lookup regardless of Windows SetupAPI enumeration order
+    struct hid_device_info raph_cfg_a = {
+        .path = "\\\\?\\HID#VID_289B&PID_0080&MI_01#cfgA#{guid}",
+        .vendor_id = 0x289b, .product_id = 0x0080,
+        .serial_number = L"400978", .interface_number = 1,
+        .usage_page = 0xFF00, .usage = 0x01,
+    };
+    struct hid_device_info unrelated = {
+        .path = "\\\\?\\HID#VID_046D&PID_C52B#mouse#{guid}",
+        .vendor_id = 0x046d, .product_id = 0xc52b,
+        .serial_number = L"", .interface_number = 0,
+        .usage_page = 0x01, .usage = 0x02,
+    };
+    struct hid_device_info raph_cfg_b = {
+        .path = "\\\\?\\HID#VID_289B&PID_0080&MI_01#cfgB#{guid}",
+        .vendor_id = 0x289b, .product_id = 0x0080,
+        .serial_number = L"999999", .interface_number = 1,
+        .usage_page = 0xFF00, .usage = 0x01,
+    };
+    struct hid_device_info raph_pad_a = {
+        .path = "\\\\?\\HID#VID_289B&PID_0080&MI_00#padA#{guid}",
+        .vendor_id = 0x289b, .product_id = 0x0080,
+        .serial_number = L"400978", .interface_number = 0,
+        .usage_page = 0x01, .usage = 0x05,
+    };
+    // Config appears BEFORE gamepad and gamepad is last (cur_dev->next == NULL)
+    raph_cfg_a.next = &unrelated;
+    unrelated.next = &raph_cfg_b;
+    raph_cfg_b.next = &raph_pad_a;
+    raph_pad_a.next = NULL;
+    enumeration_head = &raph_cfg_a;
+
+    const char *cfg_path = raphnet_find_config_path(&raph_pad_a);
+    assert(cfg_path && strcmp(cfg_path, raph_cfg_a.path) == 0);
+
+    // 7. Wine detection via ntdll!wine_get_version (this test runs under Wine)
+    assert(IsWine());
+
     puts("Wii / Wine SDL descriptor and report parsing tests passed");
     return 0;
 }

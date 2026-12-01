@@ -38,3 +38,4 @@ build.zip
 build_gh3.zip
 build/**/input_config.ini
 uwhr.log
+xinputemu.log

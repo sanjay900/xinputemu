@@ -6,6 +6,8 @@
 #include <cguid.h>
 #include <time.h>
 #include <stdio.h>
+#include <stdarg.h>
+#include <share.h>
 #include <hidapi.h>
 #include <hidapi_winapi.h>
 #include "ps3.h"
@@ -33,8 +35,6 @@ typedef enum
     pro_guitar_mustang,
     turntable,
     stage_kit,
-    raphnet_wii,
-    raphnet_ps2,
 } device_type_t;
 typedef enum
 {
@@ -49,25 +49,73 @@ typedef enum
     xbox_one,
     generic_hid,
     // a Wii remote extension read through hid-wiimote and Wine's SDL backend
-    wii_linux
+    wii_linux,
+    raphnet_wii,
+    raphnet_ps2
 } console_type_t;
 #define DIRECTINPUT_VERSION 0x0800
 #define DEBUG
 #include "dinput.h"
 #include "gip_reports.h"
+static FILE *trace_log_file = NULL;
+static BOOL trace_log_opened = FALSE;
+static CRITICAL_SECTION trace_log_cs;
+static volatile LONG trace_log_cs_state = 0;
+
+static void trace_log_lock(void)
+{
+    if (trace_log_cs_state != 2)
+    {
+        if (InterlockedCompareExchange(&trace_log_cs_state, 1, 0) == 0)
+        {
+            InitializeCriticalSection(&trace_log_cs);
+            InterlockedExchange(&trace_log_cs_state, 2);
+        }
+        else
+        {
+            while (trace_log_cs_state != 2)
+                Sleep(0);
+        }
+    }
+    EnterCriticalSection(&trace_log_cs);
+}
+
+static void trace_log_printf(const char *format, ...)
+{
+    va_list args, file_args;
+    va_start(args, format);
+    va_copy(file_args, args);
+
+    trace_log_lock();
+    if (!trace_log_opened)
+    {
+        trace_log_opened = TRUE;
+        trace_log_file = _fsopen("xinputemu.log", "w", _SH_DENYNO);
+    }
+    vprintf(format, args);
+    fflush(stdout);
+    if (trace_log_file)
+    {
+        vfprintf(trace_log_file, format, file_args);
+        fflush(trace_log_file);
+    }
+    LeaveCriticalSection(&trace_log_cs);
+
+    va_end(file_args);
+    va_end(args);
+}
+
 #ifndef TRACE
 // Available only in Wine
-#define TRACE(format, ...)                                    \
-    do                                                        \
-    {                                                         \
-        printf("TRACE[%d] " format, __LINE__, ##__VA_ARGS__); \
-        fflush(stdout);                                       \
+#define TRACE(format, ...)                                              \
+    do                                                                  \
+    {                                                                   \
+        trace_log_printf("TRACE[%d] " format, __LINE__, ##__VA_ARGS__); \
     } while (0)
-#define DPRINT(format, ...)                                 \
-    do                                                      \
-    {                                                       \
-        printf("ERR[%d] " format, __LINE__, ##__VA_ARGS__); \
-        fflush(stdout);                                     \
+#define DPRINT(format, ...)                                           \
+    do                                                                \
+    {                                                                 \
+        trace_log_printf("ERR[%d] " format, __LINE__, ##__VA_ARGS__); \
     } while (0)
 // #define TRACE(...) do { } while(0)
 // #define DPRINT(...) do { } while(0)
@@ -79,11 +127,10 @@ typedef enum
     do            \
     {             \
     } while (0)
-#define ERR(format, ...)                                    \
-    do                                                      \
-    {                                                       \
-        printf("ERR[%d] " format, __LINE__, ##__VA_ARGS__); \
-        fflush(stdout);                                     \
+#define ERR(format, ...)                                              \
+    do                                                                \
+    {                                                                 \
+        trace_log_printf("ERR[%d] " format, __LINE__, ##__VA_ARGS__); \
     } while (0)
 #endif
 #define UP 1 << 0
@@ -222,7 +269,7 @@ static bool initialized = FALSE;
 static bool override_rb = FALSE;
 static bool override_wireless = FALSE;
 static void dinput_start(void);
-static void dinput_update(int index);
+static bool dinput_update(int index);
 static bool dirExists(LPCWSTR path)
 {
     DWORD attrs = GetFileAttributesW(path);
@@ -242,7 +289,7 @@ static bool OverrideRbWithGh()
         Buffer);
     if (force_gh_guitar)
     {
-        printf("Overidding RB guitar subtype with GH guitar subtype");
+        trace_log_printf("Overidding RB guitar subtype with GH guitar subtype\n");
     }
     return force_gh_guitar;
 }
@@ -273,7 +320,7 @@ static bool OverrideWireless()
         Buffer);
     if (override_wireless)
     {
-        printf("Overidding RB guitar subtype with GH guitar subtype");
+        trace_log_printf("Overidding RB guitar subtype with GH guitar subtype\n");
     }
     return override_wireless;
 }
@@ -320,27 +367,13 @@ static bool IsMacos()
     {
         return true;
     }
-}
-
-static bool KeyExists(HKEY hKeyRoot, LPCWSTR subKey)
-{
-    HKEY hKey;
-    LONG result = RegOpenKeyExW(hKeyRoot, subKey, 0, KEY_READ, &hKey);
-
-    if (result == ERROR_SUCCESS)
-    {
-        RegCloseKey(hKey);
-        return true;
-    }
-    else
-    {
-        return false;
-    }
+    return false;
 }
 
 static bool IsWine(void)
 {
-    return KeyExists(HKEY_LOCAL_MACHINE, L"Software\\Wow6432Node\\Wine") || KeyExists(HKEY_CURRENT_USER, L"Software\\Wine");
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    return ntdll != NULL && GetProcAddress(ntdll, "wine_get_version") != NULL;
 }
 
 static bool SDLEnabled(void)
@@ -809,6 +842,7 @@ static bool detect_playstation_controller(struct CapsFlags *caps, long vidpid, h
     caps->console_type = console;
     caps->device_type = gamepad;
     caps->subtype = XINPUT_DEVSUBTYPE_GAMEPAD;
+    caps->pov = TRUE;
 
     if (console == ps3)
     {
@@ -1193,6 +1227,7 @@ static bool generic_hid_open(struct ControllerMap *controller, const char *path)
         controller->caps.ps2needschecking = true;
     }
     controller->generic = generic;
+    controller->caps.pov = generic->values[generic_hat].present;
 
     static const char *role_names[] = {"lx", "ly", "rx", "ry", "lt", "rt", "combined triggers", "hat"};
     TRACE("Generic gamepad: report %u, %u bytes\n", generic->report_id, generic->report_length);
@@ -1657,7 +1692,7 @@ static void santroller2_apply_identity(struct CapsFlags *caps, uint8_t sub_type,
         TRACE("Santroller 2 rb guitar detected!\n");
         if (override_rb)
         {
-            printf("Overriding RB guitar subtype with GH guitar subtype\n");
+            trace_log_printf("Overriding RB guitar subtype with GH guitar subtype\n");
             caps->subtype = XINPUT_DEVSUBTYPE_GUITAR_ALTERNATE;
         }
         break;
@@ -1734,7 +1769,6 @@ static void dinput_fill_caps(struct CapsFlags *caps, long vidpid, uint16_t revis
         MAKELONG(0x045e, 0x0291) /* microsoft receiver */,
         MAKELONG(0x045e, 0x02a9) /* microsoft receiver (3rd party) */,
         MAKELONG(0x045e, 0x02a1) /* microsoft controller (xpad) */,
-        MAKELONG(0x28de, 0x11ff) /* steam input virtual controller */,
     };
     static const unsigned long ps4_products[] = {
         MAKELONG(0x0e6f, 0x024a) /* PS4 Riffmaster */,
@@ -1798,6 +1832,7 @@ static void dinput_fill_caps(struct CapsFlags *caps, long vidpid, uint16_t revis
     caps->ps3thirdparty = true;
     caps->dpad_as_buttons = false;
     caps->y_axis_inverted = false;
+    caps->pov = TRUE;
     caps->subtype = XINPUT_DEVSUBTYPE_GAMEPAD;
     caps->vid = LOWORD(vidpid);
     caps->pid = HIWORD(vidpid);
@@ -1887,7 +1922,7 @@ static void dinput_fill_caps(struct CapsFlags *caps, long vidpid, uint16_t revis
             TRACE("Santroller hid rb guitar detected!\n");
             if (override_rb)
             {
-                printf("Overidding RB guitar subtype with GH guitar subtype");
+                trace_log_printf("Overidding RB guitar subtype with GH guitar subtype\n");
                 caps->subtype = XINPUT_DEVSUBTYPE_GUITAR_ALTERNATE;
             }
             break;
@@ -1910,7 +1945,7 @@ static void dinput_fill_caps(struct CapsFlags *caps, long vidpid, uint16_t revis
             TRACE("Santroller hid live guitar detected!\n");
             break;
         case DJ_HERO_TURNTABLE:
-            caps->subtype = DJ_HERO_TURNTABLE;
+            caps->subtype = XINPUT_DEVSUBTYPE_TURNTABLE;
             caps->device_type = turntable;
             caps->console_type = santroller;
             TRACE("Santroller hid turntable detected!\n");
@@ -1955,11 +1990,7 @@ static void dinput_fill_caps(struct CapsFlags *caps, long vidpid, uint16_t revis
     {
         caps->device_type = live_guitar;
         caps->console_type = ps3;
-    }
-    if (vidpid == MAKELONG(0x12BA, 0x074B))
-    {
-        caps->device_type = live_guitar;
-        caps->console_type = ps3;
+        caps->subtype = XINPUT_DEVSUBTYPE_GUITAR_ALTERNATE;
     }
     if (vidpid == MAKELONG(0x12BA, 0x0140))
     {
@@ -1975,7 +2006,7 @@ static void dinput_fill_caps(struct CapsFlags *caps, long vidpid, uint16_t revis
         {
             caps->wireless = TRUE;
             caps->console_type = xbox360;
-            if (override_wireless)
+            if (override_wireless && IsWine() && !IsMacos())
             {
                 caps->subtype = XINPUT_DEVSUBTYPE_GUITAR_ALTERNATE;
                 caps->device_type = gh_guitar;
@@ -2032,6 +2063,7 @@ static void dinput_fill_caps(struct CapsFlags *caps, long vidpid, uint16_t revis
             caps->device_type = gamepad;
             caps->console_type = raphnet_wii;
             caps->subtype = XINPUT_DEVSUBTYPE_GAMEPAD;
+            caps->pov = TRUE;
             break;
         }
     }
@@ -2044,6 +2076,7 @@ static void dinput_fill_caps(struct CapsFlags *caps, long vidpid, uint16_t revis
             caps->device_type = gamepad;
             caps->console_type = raphnet_ps2;
             caps->subtype = XINPUT_DEVSUBTYPE_GAMEPAD;
+            caps->pov = TRUE;
             break;
         }
     }
@@ -2815,24 +2848,75 @@ static const wchar_t *proton_santroller_fallback_serial(const struct hid_device_
     return serial;
 }
 
+// Finds the Raphnet adapter's vendor-defined raw HID config interface in enumeration_head,
+// since Windows SetupAPI does not guarantee it immediately follows the gamepad interface.
+static const char *raphnet_find_config_path(const struct hid_device_info *cur_dev)
+{
+    const char *fallback = NULL;
+    for (const struct hid_device_info *other = enumeration_head; other; other = other->next)
+    {
+        if (other == cur_dev || !other->path)
+            continue;
+        if (other->vendor_id != cur_dev->vendor_id || other->product_id != cur_dev->product_id)
+            continue;
+        if (cur_dev->serial_number && cur_dev->serial_number[0] &&
+            other->serial_number && other->serial_number[0] &&
+            wcscmp(cur_dev->serial_number, other->serial_number) != 0)
+            continue;
+        bool is_gamepad = other->usage_page == HID_USAGE_PAGE_GENERIC &&
+                          (other->usage == HID_USAGE_GENERIC_JOYSTICK || other->usage == HID_USAGE_GENERIC_GAMEPAD);
+        if (is_gamepad)
+            continue;
+        if (other->usage_page >= 0xFF00)
+            return other->path;
+        if (!fallback)
+            fallback = other->path;
+    }
+    return fallback;
+}
+
+static size_t raphnet_feature_report_length(const char *path)
+{
+    HANDLE handle = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (handle == INVALID_HANDLE_VALUE)
+        return 64;
+    PHIDP_PREPARSED_DATA preparsed = NULL;
+    size_t length = 64;
+    if (HidD_GetPreparsedData(handle, &preparsed))
+    {
+        HIDP_CAPS caps;
+        if (HidP_GetCaps(preparsed, &caps) == HIDP_STATUS_SUCCESS &&
+            caps.FeatureReportByteLength >= 4 && caps.FeatureReportByteLength <= 65)
+        {
+            length = caps.FeatureReportByteLength;
+        }
+        HidD_FreePreparsedData(preparsed);
+    }
+    CloseHandle(handle);
+    return length;
+}
+
 void print_device(struct hid_device_info *cur_dev)
 {
-    printf("Device Found\n  type: %04hx %04hx\n  path: %s\n  serial_number: %ls", cur_dev->vendor_id, cur_dev->product_id, cur_dev->path, cur_dev->serial_number);
-    printf("\n");
-    printf("  Manufacturer: %ls\n", cur_dev->manufacturer_string);
-    printf("  Product:      %ls\n", cur_dev->product_string);
-    printf("  Release:      %hx\n", cur_dev->release_number);
-    printf("  Interface:    %d\n", cur_dev->interface_number);
-    printf("  Usage (page): 0x%hx (0x%hx)\n", cur_dev->usage, cur_dev->usage_page);
-    printf("  Bus type: %u (%s)\n", (unsigned)cur_dev->bus_type, hid_bus_name(cur_dev->bus_type));
-    printf("\n");
+    trace_log_printf("Device Found\n  type: %04hx %04hx\n  path: %s\n  serial_number: %ls\n", cur_dev->vendor_id, cur_dev->product_id, cur_dev->path, cur_dev->serial_number);
+    trace_log_printf("  Manufacturer: %ls\n", cur_dev->manufacturer_string);
+    trace_log_printf("  Product:      %ls\n", cur_dev->product_string);
+    trace_log_printf("  Release:      %hx\n", cur_dev->release_number);
+    trace_log_printf("  Interface:    %d\n", cur_dev->interface_number);
+    trace_log_printf("  Usage (page): 0x%hx (0x%hx)\n", cur_dev->usage, cur_dev->usage_page);
+    trace_log_printf("  Bus type: %u (%s)\n\n", (unsigned)cur_dev->bus_type, hid_bus_name(cur_dev->bus_type));
     if (dinput.mapped == sizeof(controllers) / sizeof(*controllers))
         return;
+    hid_device *device = hid_open_path(cur_dev->path);
+    if (!device)
+    {
+        TRACE("Unable to open HID device %s, skipping\n", cur_dev->path);
+        return;
+    }
     controllers[dinput.mapped].xinput_index = -1;
     controllers[dinput.mapped].connected = TRUE;
     controllers[dinput.mapped].caps.wine_gamepad = FALSE;
-    controllers[dinput.mapped].device = hid_open_path(cur_dev->path);
-    hid_device *device = controllers[dinput.mapped].device;
+    controllers[dinput.mapped].device = device;
     hid_set_nonblocking(device, 1);
     wcsncpy(controllers[dinput.mapped].serial, cur_dev->serial_number ? cur_dev->serial_number : L"", 127);
     controllers[dinput.mapped].serial[127] = L'\0';
@@ -2902,49 +2986,79 @@ void print_device(struct hid_device_info *cur_dev)
 
     if (controllers[dinput.mapped].caps.console_type == raphnet_wii || controllers[dinput.mapped].caps.console_type == raphnet_ps2)
     {
-        // config interface follows gamepad interface
-        hid_device *config = hid_open_path(cur_dev->next->path);
-        uint8_t data[65] = {0x00, 0x00, 0x00, 0x00};
-        uint8_t data2[65] = {0x00, 0x06, 0x00, 0x00};
-        for (int i = 0; i < 10; i++)
+        const char *config_path = raphnet_find_config_path(cur_dev);
+        hid_device *config = config_path ? hid_open_path(config_path) : NULL;
+        if (!config)
         {
-            hid_send_feature_report(config, data2, sizeof(data2));
-            hid_get_feature_report(config, data, sizeof(data));
-            if (data[1])
-            {
-                printf("raphnet type: %d\r\n", data[3]);
-
-                switch (data[3])
-                {
-                case RNT_TYPE_PSX_DIGITAL:
-                case RNT_TYPE_PSX_ANALOG:
-                case RNT_TYPE_PSX_NEGCON:
-                case RNT_TYPE_PSX_MOUSE:
-                case RNT_TYPE_CLASSIC:
-                case RNT_TYPE_UDRAW_TABLET:
-                case RNT_TYPE_NUNCHUK:
-                case RNT_TYPE_CLASSIC_PRO:
-                    controllers[dinput.mapped].caps.device_type = gamepad;
-                    controllers[dinput.mapped].caps.subtype = XINPUT_DEVSUBTYPE_GAMEPAD;
-                    printf("Raphnet controller type: gamepad\r\n");
-                    // TODO: check if its a ps2 guitar
-                    break;
-                case RNT_TYPE_WII_GUITAR:
-                    controllers[dinput.mapped].caps.device_type = gh_guitar;
-                    controllers[dinput.mapped].caps.subtype = XINPUT_DEVSUBTYPE_GUITAR_ALTERNATE;
-                    printf("Raphnet controller type: guitar\r\n");
-                    break;
-                case RNT_TYPE_WII_DRUM:
-                    controllers[dinput.mapped].caps.device_type = gh_drum;
-                    controllers[dinput.mapped].caps.subtype = XINPUT_DEVSUBTYPE_DRUM_KIT;
-                    printf("Raphnet controller type: drum\r\n");
-                    break;
-                }
-                break;
-            }
-            Sleep(100);
+            TRACE("Raphnet config interface not found or could not be opened (%s)\n", config_path ? config_path : "none");
         }
-        hid_close(config);
+        else
+        {
+            // advXarch adapters use a 63-byte feature report (+1 report ID byte = 64 bytes)
+            size_t report_len = raphnet_feature_report_length(config_path);
+            uint8_t data[65] = {0};
+            uint8_t data2[65] = {0};
+            data2[0] = 0x00;
+            data2[1] = 0x06; // RQ_RNT_GET_CONTROLLER_TYPE
+            data2[2] = (uint8_t)sibling;
+            bool detected = false;
+            for (int attempt = 0; attempt < 10 && !detected; attempt++)
+            {
+                int sent = hid_send_feature_report(config, data2, report_len);
+                if (sent < 0)
+                {
+                    TRACE("Raphnet send feature report failed (%zu bytes): %ls\n", report_len, hid_error(config));
+                    Sleep(50);
+                    continue;
+                }
+                for (int poll = 0; poll < 5; poll++)
+                {
+                    memset(data, 0, sizeof(data));
+                    data[0] = 0x00;
+                    int got = hid_get_feature_report(config, data, report_len);
+                    if (got < 0)
+                    {
+                        TRACE("Raphnet get feature report failed (%zu bytes): %ls\n", report_len, hid_error(config));
+                        break;
+                    }
+                    if (got >= 4 && data[1])
+                    {
+                        trace_log_printf("raphnet type: %d\r\n", data[3]);
+
+                        switch (data[3])
+                        {
+                        case RNT_TYPE_PSX_DIGITAL:
+                        case RNT_TYPE_PSX_ANALOG:
+                        case RNT_TYPE_PSX_NEGCON:
+                        case RNT_TYPE_PSX_MOUSE:
+                        case RNT_TYPE_CLASSIC:
+                        case RNT_TYPE_UDRAW_TABLET:
+                        case RNT_TYPE_NUNCHUK:
+                        case RNT_TYPE_CLASSIC_PRO:
+                            controllers[dinput.mapped].caps.device_type = gamepad;
+                            controllers[dinput.mapped].caps.subtype = XINPUT_DEVSUBTYPE_GAMEPAD;
+                            trace_log_printf("Raphnet controller type: gamepad\r\n");
+                            // TODO: check if its a ps2 guitar
+                            break;
+                        case RNT_TYPE_WII_GUITAR:
+                            controllers[dinput.mapped].caps.device_type = gh_guitar;
+                            controllers[dinput.mapped].caps.subtype = XINPUT_DEVSUBTYPE_GUITAR_ALTERNATE;
+                            trace_log_printf("Raphnet controller type: guitar\r\n");
+                            break;
+                        case RNT_TYPE_WII_DRUM:
+                            controllers[dinput.mapped].caps.device_type = gh_drum;
+                            controllers[dinput.mapped].caps.subtype = XINPUT_DEVSUBTYPE_DRUM_KIT;
+                            trace_log_printf("Raphnet controller type: drum\r\n");
+                            break;
+                        }
+                        detected = true;
+                        break;
+                    }
+                    Sleep(20);
+                }
+            }
+            hid_close(config);
+        }
     }
     dinput.mapped++;
 }
@@ -2985,13 +3099,13 @@ void print_devices_with_descriptor(struct hid_device_info *cur_dev)
         device_type_t wii_type;
         if (wii && wii_part_ignored(cur_dev->product_string))
         {
-            printf("found %ls, skipping\n", cur_dev->product_string);
+            trace_log_printf("found %ls, skipping\n", cur_dev->product_string);
             continue;
         }
         if (strstr(cur_dev->path, "IG_") && !wine_read_directly(cur_dev->vendor_id, cur_dev->product_id) &&
             !(wii && wii_instrument_type(cur_dev->product_string, &wii_type)))
         {
-            printf("found xinput, skipping\n");
+            trace_log_printf("found xinput, skipping\n");
             continue;
         }
         bool already_proxied = false;
@@ -3007,7 +3121,7 @@ void print_devices_with_descriptor(struct hid_device_info *cur_dev)
         }
         if (already_proxied)
         {
-            printf("found device %04hx:%04hx already proxied as xinput, skipping\n", cur_dev->vendor_id, cur_dev->product_id);
+            trace_log_printf("found device %04hx:%04hx already proxied as xinput, skipping\n", cur_dev->vendor_id, cur_dev->product_id);
             continue;
         }
         if (!(cur_dev->usage == HID_USAGE_GENERIC_JOYSTICK || cur_dev->usage == HID_USAGE_GENERIC_GAMEPAD) || cur_dev->usage_page != HID_USAGE_PAGE_GENERIC)
@@ -3064,16 +3178,15 @@ static int string_ends_with(const char *str, const char *suffix)
 static const uint8_t pickup_vals[] = {0x17, 0x4B, 0x79, 0xAB, 0xE0};
 uint8_t ps3_ghl_wakeup[] = {0x00, 0x02, 0x08, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00};
 uint8_t ps4_ghl_wakeup[] = {0x30, 0x02, 0x08, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00};
-static void dinput_update(int index)
+static bool dinput_update(int index)
 {
-    HRESULT hr;
-    DIJOYSTATE2 data;
     XINPUT_GAMEPAD gamepad_state;
+    bool got_data = false;
 
     if (dinput.enabled)
     {
-        uint8_t last_pickup = gamepad_state.bLeftTrigger;
-        int16_t last_whammy = gamepad_state.sThumbRX;
+        uint8_t last_pickup = controllers[index].state.Gamepad.bLeftTrigger;
+        int16_t last_whammy = controllers[index].state.Gamepad.sThumbRX;
         struct CapsFlags caps = controllers[index].caps;
         memset(&gamepad_state, 0, sizeof(XINPUT_GAMEPAD));
         if (controllers[index].caps.device_type == live_guitar)
@@ -3107,8 +3220,9 @@ static void dinput_update(int index)
                     controllers[index].state.dwPacketNumber++;
                 }
             }
-            return;
+            return false;
         }
+        got_data = true;
         if (controllers[index].caps.console_type == santroller_2)
         {
             // Santroller 2 reports are based on xinput but use a HID style hat unless dpad_as_buttons is set
@@ -3330,9 +3444,9 @@ static void dinput_update(int index)
                     if (report->back)
                         gamepad_state.wButtons |= XINPUT_GAMEPAD_BACK;
 
-                    // ps3 rb whammy and pickup resets ot 0x7f when not touched, so ignore that state
+                    // ps3 rb whammy and pickup resets to 0x7f when not touched, so ignore that state
                     int32_t whammy = (report->whammy << 8) - 32767;
-                    gamepad_state.sThumbRX = whammy == 0x7f ? last_whammy : whammy;
+                    gamepad_state.sThumbRX = report->whammy == 0x7f ? last_whammy : whammy;
                     gamepad_state.bLeftTrigger = report->pickup == 0x7f ? last_pickup : report->pickup;
                     gamepad_state.sThumbRY = report->tilt ? 32767 : 0;
                     break;
@@ -3557,9 +3671,9 @@ static void dinput_update(int index)
                 if (report->back)
                     gamepad_state.wButtons |= XINPUT_GAMEPAD_BACK;
 
-                // ps3 rb whammy and pickup resets ot 0x7f when not touched, so ignore that state
+                // ps3 rb whammy and pickup resets to 0x7f when not touched, so ignore that state
                 int32_t whammy = (report->whammy << 8) - 32767;
-                gamepad_state.sThumbRX = whammy == 0x7f ? last_whammy : whammy;
+                gamepad_state.sThumbRX = report->whammy == 0x7f ? last_whammy : whammy;
                 gamepad_state.bLeftTrigger = report->pickup == 0x7f ? last_pickup : report->pickup;
                 gamepad_state.sThumbRY = report->tilt ? 32767 : 0;
                 break;
@@ -3707,11 +3821,23 @@ static void dinput_update(int index)
         }
         if (controllers[index].caps.console_type == raphnet_wii)
         {
+            uint8_t raphnet_buf[sizeof(RaphnetGuitar_Data_t)];
+            const uint8_t *rptr = data;
+            if (size == (int)sizeof(RaphnetGuitar_Data_t) - 1)
+            {
+                raphnet_buf[0] = 0;
+                memcpy(raphnet_buf + 1, data, size);
+                rptr = raphnet_buf;
+            }
+            else if (size < (int)sizeof(RaphnetGuitar_Data_t))
+            {
+                return true;
+            }
             switch (controllers[index].caps.device_type)
             {
             case gh_guitar:
             {
-                RaphnetGuitar_Data_t *report = (RaphnetGuitar_Data_t *)data;
+                const RaphnetGuitar_Data_t *report = (const RaphnetGuitar_Data_t *)rptr;
                 if (report->green)
                     gamepad_state.wButtons |= XINPUT_GAMEPAD_A;
                 if (report->red)
@@ -3737,7 +3863,7 @@ static void dinput_update(int index)
             }
             case gh_drum:
             {
-                RaphnetDrum_Data_t *report = (RaphnetDrum_Data_t *)data;
+                const RaphnetDrum_Data_t *report = (const RaphnetDrum_Data_t *)rptr;
                 if (report->green)
                     gamepad_state.wButtons |= XINPUT_GAMEPAD_A;
                 if (report->red)
@@ -3756,7 +3882,7 @@ static void dinput_update(int index)
             }
             case gamepad:
             {
-                RaphnetGamepad_Data_t *report = (RaphnetGamepad_Data_t *)data;
+                const RaphnetGamepad_Data_t *report = (const RaphnetGamepad_Data_t *)rptr;
                 if (report->a)
                     gamepad_state.wButtons |= XINPUT_GAMEPAD_A;
                 if (report->b)
@@ -3791,9 +3917,23 @@ static void dinput_update(int index)
         }
         if (caps.console_type == ps4)
         {
-
-            PS4Dpad_Data_t *report = (PS4Dpad_Data_t *)data;
-            uint8_t dpad = report->dpad >= 0x08 ? 0 : dpad_bindings_reverse[report->dpad];
+            const uint8_t *ps4_data = data;
+            int ps4_size = size;
+            if (caps.device_type == gamepad)
+            {
+                // USB and BT minimal use report 0x01; BT extended uses report 0x11 with a 2-byte BT header before the same layout
+                if (data[0] == 0x11 && size >= 12)
+                {
+                    ps4_data = data + 2;
+                    ps4_size = size - 2;
+                }
+                else if (data[0] != 0x01 || size < 10)
+                {
+                    return true;
+                }
+            }
+            const PS4Dpad_Data_t *dpad_report = (const PS4Dpad_Data_t *)ps4_data;
+            uint8_t dpad = dpad_report->dpad >= 0x08 ? 0 : dpad_bindings_reverse[dpad_report->dpad];
             bool up = dpad & UP;
             bool left = dpad & LEFT;
             bool down = dpad & DOWN;
@@ -3802,10 +3942,8 @@ static void dinput_update(int index)
             {
             case gamepad:
             {
-                PS4Gamepad_Data_t *report = (PS4Gamepad_Data_t *)data;
-                // report 1 is the only one with input in it, keep the last state for anything else
-                if (report->report_id != 0x01)
-                    return;
+                const PS4Gamepad_Data_t *report = (const PS4Gamepad_Data_t *)ps4_data;
+                (void)ps4_size;
                 PS_FILL_GAMEPAD(gamepad_state, report, up, down, left, right);
                 break;
             }
@@ -3922,9 +4060,27 @@ static void dinput_update(int index)
         }
         if (caps.console_type == ps5)
         {
-
-            PS5Dpad_Data_t *report = (PS5Dpad_Data_t *)data;
-            uint8_t dpad = report->dpad >= 0x08 ? 0 : dpad_bindings_reverse[report->dpad];
+            const uint8_t *ps5_data = data;
+            bool bt_minimal = false;
+            if (caps.device_type == gamepad)
+            {
+                // USB uses report 0x01 (64 bytes), BT extended uses report 0x31 (+1 byte header),
+                // and BT minimal uses 10-byte report 0x01 in the DS4 byte layout
+                if (data[0] == 0x31 && size >= 12)
+                {
+                    ps5_data = data + 1;
+                }
+                else if (data[0] == 0x01 && size >= 10 && size < 64)
+                {
+                    bt_minimal = true;
+                }
+                else if (data[0] != 0x01 || size < 11)
+                {
+                    return true;
+                }
+            }
+            uint8_t raw_dpad = bt_minimal ? ((const PS4Dpad_Data_t *)ps5_data)->dpad : ((const PS5Dpad_Data_t *)ps5_data)->dpad;
+            uint8_t dpad = raw_dpad >= 0x08 ? 0 : dpad_bindings_reverse[raw_dpad];
             bool up = dpad & UP;
             bool left = dpad & LEFT;
             bool down = dpad & DOWN;
@@ -3933,11 +4089,16 @@ static void dinput_update(int index)
             {
             case gamepad:
             {
-                PS5Gamepad_Data_t *report = (PS5Gamepad_Data_t *)data;
-                // report 1 is the only one with input in it, keep the last state for anything else
-                if (report->report_id != 0x01)
-                    return;
-                PS_FILL_GAMEPAD(gamepad_state, report, up, down, left, right);
+                if (bt_minimal)
+                {
+                    const PS4Gamepad_Data_t *report = (const PS4Gamepad_Data_t *)ps5_data;
+                    PS_FILL_GAMEPAD(gamepad_state, report, up, down, left, right);
+                }
+                else
+                {
+                    const PS5Gamepad_Data_t *report = (const PS5Gamepad_Data_t *)ps5_data;
+                    PS_FILL_GAMEPAD(gamepad_state, report, up, down, left, right);
+                }
                 break;
             }
             case rb_guitar:
@@ -4020,16 +4181,16 @@ static void dinput_update(int index)
         if (controllers[index].caps.console_type == wii_linux)
         {
             if (!wii_linux_update(&controllers[index], data, size, &gamepad_state))
-                return;
+                return true;
         }
         if (controllers[index].caps.console_type == linux_sdl)
         {
             int axis_bytes = caps.axis_bytes ? caps.axis_bytes : 2;
             int header = caps.input_report_id ? 1 : 0;
             if (header && data[0] != caps.input_report_id)
-                return;
+                return true;
             if (size < header + caps.axes * axis_bytes)
-                return;
+                return true;
             {
                 int16_t axis0 = (caps.axes > 0) ? read_sdl_axis(data, header + 0 * axis_bytes, axis_bytes) : 0;
                 int16_t axis1 = (caps.axes > 1) ? read_sdl_axis(data, header + 1 * axis_bytes, axis_bytes) : 0;
@@ -4264,21 +4425,27 @@ static void dinput_update(int index)
         controllers[index].state.Gamepad = gamepad_state;
         controllers[index].state.dwPacketNumber++;
     }
+    return got_data;
 }
 
 static unsigned __stdcall dinput_update_all(void *argument)
 {
     while (1)
     {
+        bool got_data = false;
         for (int index = 0; index < XUSER_MAX_COUNT; index++)
         {
             if (controllers[index].connected && controllers[index].xinput_index == -1 &&
                 controllers[index].caps.console_type != xbox_one)
             {
-                dinput_update(index);
+                if (dinput_update(index))
+                    got_data = true;
             }
         }
+        if (!got_data)
+            Sleep(1);
     }
+    return 0;
 }
 
 /* ===================== Xbox One (GIP) instruments ========================= */
@@ -4824,7 +4991,15 @@ void dumb_Init(DWORD version)
 
 void dumb_Cleanup()
 {
-    // Does nothing as well
+    if (trace_log_cs_state == 2 && TryEnterCriticalSection(&trace_log_cs))
+    {
+        if (trace_log_file)
+        {
+            fclose(trace_log_file);
+            trace_log_file = NULL;
+        }
+        LeaveCriticalSection(&trace_log_cs);
+    }
 }
 
 static void FixupProxiedXInput(int index, XINPUT_STATE *state)
@@ -5077,7 +5252,7 @@ DWORD dumb_XInputGetCapabilities(DWORD index, DWORD flags,
     if (!initialized)
         dumb_XInputEnable(TRUE);
 
-    if (index >= XUSER_MAX_COUNT)
+    if (index >= XUSER_MAX_COUNT || !capabilities)
         return ERROR_BAD_ARGUMENTS;
     if (!controllers[index].connected)
         return ERROR_DEVICE_NOT_CONNECTED;
@@ -5100,17 +5275,33 @@ DWORD dumb_XInputGetCapabilities(DWORD index, DWORD flags,
     if (controllers[index].caps.ps2needschecking)
         return ERROR_DEVICE_NOT_CONNECTED;
 
+    memset(capabilities, 0, sizeof(*capabilities));
     capabilities->Type = XINPUT_DEVTYPE_GAMEPAD;
+    capabilities->SubType = controllers[index].caps.subtype;
 
-    capabilities->Flags = 0;
-    if (controllers[index].caps.jedi || controllers[index].caps.device_type == rb_drum)
+    bool is_gamepad = controllers[index].caps.subtype == XINPUT_DEVSUBTYPE_GAMEPAD;
+    if (is_gamepad || controllers[index].caps.jedi || controllers[index].caps.device_type == rb_drum)
         capabilities->Flags |= XINPUT_CAPS_FFB_SUPPORTED;
     if (!controllers[index].caps.pov || controllers[index].caps.device_type == live_guitar)
         capabilities->Flags |= XINPUT_CAPS_NO_NAVIGATION;
 
-    capabilities->SubType = controllers[index].caps.subtype;
-    capabilities->Vibration = controllers[index].vibration;
-    capabilities->Gamepad = controllers[index].state.Gamepad;
+    // XInputGetCapabilities reports bitmasks of supported controls rather than live controller state
+    capabilities->Gamepad.wButtons = 0xF3FF;
+    capabilities->Gamepad.sThumbLX = (SHORT)0xFFC0;
+    capabilities->Gamepad.sThumbLY = (SHORT)0xFFC0;
+    capabilities->Gamepad.sThumbRX = (SHORT)0xFFC0;
+    capabilities->Gamepad.sThumbRY = (SHORT)0xFFC0;
+    if (is_gamepad)
+    {
+        capabilities->Gamepad.bLeftTrigger = 0xFF;
+        capabilities->Gamepad.bRightTrigger = 0xFF;
+        capabilities->Vibration.wLeftMotorSpeed = 0xFF;
+        capabilities->Vibration.wRightMotorSpeed = 0xFF;
+    }
+    else if (controllers[index].caps.device_type == rb_guitar)
+    {
+        capabilities->Gamepad.bLeftTrigger = 0xFF;
+    }
     TRACE("dumb_XInputGetCapabilities (%d)\n", capabilities->SubType);
 
     return ERROR_SUCCESS;
