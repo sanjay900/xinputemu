@@ -159,7 +159,8 @@ struct CapsFlags
     BOOL wireless, jedi, pov, windows, macos, sdl, ps2needschecking, ps3thirdparty, dpad_as_buttons, y_axis_inverted;
     // a gamepad Wine built from an SDL game controller, in the layout its own XInput reads
     BOOL wine_gamepad;
-    int axes, buttons, hats, subtype;
+    int axes, axis_bytes, buttons, hats, subtype;
+    uint8_t input_report_id;
     uint16_t vid, pid;
     device_type_t device_type;
     console_type_t console_type;
@@ -383,52 +384,228 @@ static bool IsVendorHidRaw(uint16_t vid)
     return false;
 }
 
-static void parse_wine_sdl_descriptor(hid_device *device, int *out_axes, int *out_buttons, int *out_hats, BOOL *out_pov)
+static void parse_wine_sdl_descriptor_bytes(const uint8_t *desc, int len, int *out_axes, int *out_axis_bytes, int *out_buttons, int *out_hats, BOOL *out_pov, uint8_t *out_report_id)
 {
     *out_axes = 4;
+    *out_axis_bytes = 2;
     *out_pov = TRUE;
     *out_hats = 1;
     *out_buttons = 13;
-    uint8_t desc[512];
-    int len = hid_get_report_descriptor(device, desc, sizeof(desc));
-    if (len <= 0) return;
+    *out_report_id = 1;
+    if (!desc || len <= 0)
+        return;
+
+    struct
+    {
+        uint32_t usage_page;
+        uint32_t report_size;
+        uint32_t report_count;
+        uint8_t report_id;
+    } state = {0}, stack[8];
+    int stack_depth = 0;
+
+    struct
+    {
+        uint32_t page;
+        uint16_t usage;
+    } usages[64];
+    int usage_count = 0;
+    bool has_usage_min = false, has_usage_max = false;
+    uint32_t usage_min = 0, usage_max = 0;
+    int usage_min_size = 0;
 
     int axes = 0;
+    int axis_bytes = 0;
     int hats = 0;
     int buttons = 0;
+    bool has_input_report = false;
+    uint8_t input_report_id = 0;
 
-    for (int i = 0; i < len; i++)
+    int i = 0;
+    while (i < len)
     {
-        if (i + 1 < len && desc[i] == 0x09 && desc[i + 1] == 0x39)
+        uint8_t prefix = desc[i];
+        if (prefix == 0xFE)
         {
-            hats++;
+            if (i + 1 >= len)
+                break;
+            i += 3 + desc[i + 1];
+            continue;
         }
-        if (i + 1 < len && desc[i] == 0x09 && desc[i + 1] >= 0x30 && desc[i + 1] <= 0x38)
+        int size = prefix & 0x03;
+        if (size == 3)
+            size = 4;
+        if (i + 1 + size > len)
+            break;
+        uint32_t value = 0;
+        for (int j = 0; j < size; j++)
+            value |= (uint32_t)desc[i + 1 + j] << (8 * j);
+
+        switch (prefix & 0xFC)
         {
-            axes++;
-        }
-        if (i + 1 < len && desc[i] == 0x05 && desc[i + 1] == 0x09)
-        {
-            for (int j = i + 2; j < len && j < i + 32; j++)
+        case 0x04: // Usage Page
+            state.usage_page = value;
+            break;
+        case 0x74: // Report Size
+            state.report_size = value;
+            break;
+        case 0x84: // Report ID
+            state.report_id = (uint8_t)value;
+            break;
+        case 0x94: // Report Count
+            state.report_count = value;
+            break;
+        case 0xA4: // Push
+            if (stack_depth < (int)(sizeof(stack) / sizeof(stack[0])))
+                stack[stack_depth++] = state;
+            break;
+        case 0xB4: // Pop
+            if (stack_depth > 0)
+                state = stack[--stack_depth];
+            break;
+        case 0x08: // Usage
+            if (usage_count < (int)(sizeof(usages) / sizeof(usages[0])))
             {
-                if (desc[j] == 0x29 && j + 1 < len)
+                usages[usage_count].page = size == 4 ? (value >> 16) : state.usage_page;
+                usages[usage_count].usage = value & 0xFFFF;
+                usage_count++;
+            }
+            break;
+        case 0x18: // Usage Minimum
+            has_usage_min = true;
+            usage_min = value;
+            usage_min_size = size;
+            break;
+        case 0x28: // Usage Maximum
+            has_usage_max = true;
+            usage_max = value;
+            break;
+        case 0x80: // Input
+            // Skip constant/padding fields and secondary input reports (e.g. PID state)
+            if (!(value & 0x01) && state.report_count > 0 &&
+                (!has_input_report || state.report_id == input_report_id))
+            {
+                bool matched_control = false;
+                if (usage_count > 0)
                 {
-                    buttons = desc[j + 1];
-                    break;
+                    for (uint32_t k = 0; k < state.report_count; k++)
+                    {
+                        int idx = (int)k < usage_count ? (int)k : usage_count - 1;
+                        uint32_t page = usages[idx].page;
+                        uint16_t usage = usages[idx].usage;
+                        if (page == HID_USAGE_PAGE_GENERIC)
+                        {
+                            if (usage == HID_USAGE_GENERIC_HATSWITCH)
+                            {
+                                hats++;
+                                matched_control = true;
+                            }
+                            else if (usage >= 0x30 && usage <= 0x38)
+                            {
+                                axes++;
+                                if (!axis_bytes && state.report_size >= 8 && (state.report_size % 8) == 0)
+                                    axis_bytes = (int)(state.report_size / 8);
+                                matched_control = true;
+                            }
+                        }
+                        else if (page == HID_USAGE_PAGE_BUTTON)
+                        {
+                            buttons++;
+                            matched_control = true;
+                        }
+                    }
                 }
-                else if (desc[j] == 0x2a && j + 2 < len)
+                else if (has_usage_min && has_usage_max)
                 {
-                    buttons = desc[j + 1] | (desc[j + 2] << 8);
-                    break;
+                    uint32_t page = usage_min_size == 4 ? (usage_min >> 16) : state.usage_page;
+                    uint16_t umin = usage_min & 0xFFFF;
+                    uint16_t umax = usage_max & 0xFFFF;
+                    if (page == HID_USAGE_PAGE_BUTTON)
+                    {
+                        buttons += (int)state.report_count;
+                        matched_control = true;
+                    }
+                    else if (page == HID_USAGE_PAGE_GENERIC)
+                    {
+                        for (uint32_t k = 0; k < state.report_count; k++)
+                        {
+                            uint16_t usage = (umin + k <= umax) ? (uint16_t)(umin + k) : umax;
+                            if (usage == HID_USAGE_GENERIC_HATSWITCH)
+                            {
+                                hats++;
+                                matched_control = true;
+                            }
+                            else if (usage >= 0x30 && usage <= 0x38)
+                            {
+                                axes++;
+                                if (!axis_bytes && state.report_size >= 8 && (state.report_size % 8) == 0)
+                                    axis_bytes = (int)(state.report_size / 8);
+                                matched_control = true;
+                            }
+                        }
+                    }
+                }
+                if (matched_control && !has_input_report)
+                {
+                    has_input_report = true;
+                    input_report_id = state.report_id;
                 }
             }
+            usage_count = 0;
+            has_usage_min = false;
+            has_usage_max = false;
+            break;
+        case 0x90: // Output
+        case 0xB0: // Feature
+        case 0xA0: // Collection
+        case 0xC0: // End Collection
+            usage_count = 0;
+            has_usage_min = false;
+            has_usage_max = false;
+            break;
         }
+        i += 1 + size;
     }
 
-    if (axes > 0) *out_axes = axes;
-    *out_pov = (hats > 0);
-    *out_hats = hats;
-    if (buttons > 0) *out_buttons = buttons;
+    if (has_input_report)
+    {
+        *out_axes = axes;
+        if (axis_bytes > 0)
+            *out_axis_bytes = axis_bytes;
+        *out_pov = (hats > 0);
+        *out_hats = hats;
+        *out_buttons = buttons;
+        *out_report_id = input_report_id;
+    }
+}
+
+static void parse_wine_sdl_descriptor(hid_device *device, int *out_axes, int *out_axis_bytes, int *out_buttons, int *out_hats, BOOL *out_pov, uint8_t *out_report_id)
+{
+    uint8_t desc[HID_API_MAX_REPORT_DESCRIPTOR_SIZE];
+    int len = hid_get_report_descriptor(device, desc, sizeof(desc));
+    parse_wine_sdl_descriptor_bytes(desc, len, out_axes, out_axis_bytes, out_buttons, out_hats, out_pov, out_report_id);
+}
+
+static int16_t read_sdl_axis(const uint8_t *data, int offset, int axis_bytes)
+{
+    if (axis_bytes == 4)
+    {
+        int32_t value;
+        memcpy(&value, data + offset, sizeof(value));
+        if (value < -32768)
+            return -32768;
+        if (value > 32767)
+            return 32767;
+        return (int16_t)value;
+    }
+    if (axis_bytes == 1)
+    {
+        int8_t value = (int8_t)data[offset];
+        return (int16_t)(value * 256);
+    }
+    int16_t value;
+    memcpy(&value, data + offset, sizeof(value));
+    return value;
 }
 
 const char *hid_bus_name(hid_bus_type bus_type)
@@ -1966,9 +2143,9 @@ static void dinput_fill_caps(struct CapsFlags *caps, long vidpid, uint16_t revis
     if (device && !IsVendorHidRaw(LOWORD(vidpid)))
     {
         caps->console_type = linux_sdl;
-        parse_wine_sdl_descriptor(device, &caps->axes, &caps->buttons, &caps->hats, &caps->pov);
-        TRACE("Configured device %08lx as linux_sdl (axes: %d, buttons: %d, hats: %d)\n",
-              vidpid, caps->axes, caps->buttons, caps->hats);
+        parse_wine_sdl_descriptor(device, &caps->axes, &caps->axis_bytes, &caps->buttons, &caps->hats, &caps->pov, &caps->input_report_id);
+        TRACE("Configured device %08lx as linux_sdl (axes: %d x %dB, buttons: %d, hats: %d, report_id: %u)\n",
+              vidpid, caps->axes, caps->axis_bytes, caps->buttons, caps->hats, caps->input_report_id);
     }
     else if (device && caps->console_type == xinput)
     {
@@ -2079,18 +2256,22 @@ struct wii_input
     int hat_count;
 };
 
-// Wine's report for an SDL joystick is the report ID, an int16 per axis, the hats at 4 bits each, then the buttons
+// Wine's report for an SDL joystick is the report ID, an axis_bytes-wide int per axis (int16 on upstream Wine, int32 on Proton),
+// the hats at 4 bits each, then the buttons
 static bool wii_parse_sdl_joystick(const struct CapsFlags *caps, const uint8_t *data, int size, struct wii_input *input)
 {
-    int hat_offset = 1 + caps->axes * 2;
+    int axis_bytes = caps->axis_bytes ? caps->axis_bytes : 2;
+    int header = caps->input_report_id ? 1 : 0;
+    if (header && (size < 1 || data[0] != caps->input_report_id))
+        return false;
+    int hat_offset = header + caps->axes * axis_bytes;
     int button_offset = hat_offset + (caps->hats + 1) / 2;
     if (caps->axes < 2 || size < button_offset + (caps->buttons + 7) / 8)
         return false;
-    const int16_t *axes = (const int16_t *)(data + 1);
-    input->stick_x = axes[0];
-    input->stick_y = axes[1];
-    input->touchbar = caps->axes > 2 ? wii_unscale_axis(axes[2], 0x1F) : 0x0F;
-    input->whammy = caps->axes > 3 ? wii_unscale_axis(axes[3], 0x0F) : 0;
+    input->stick_x = read_sdl_axis(data, header + 0 * axis_bytes, axis_bytes);
+    input->stick_y = read_sdl_axis(data, header + 1 * axis_bytes, axis_bytes);
+    input->touchbar = caps->axes > 2 ? wii_unscale_axis(read_sdl_axis(data, header + 2 * axis_bytes, axis_bytes), 0x1F) : 0x0F;
+    input->whammy = caps->axes > 3 ? wii_unscale_axis(read_sdl_axis(data, header + 3 * axis_bytes, axis_bytes), 0x0F) : 0;
     for (int i = 0; i < caps->buttons && i < 32; i++)
         if (data[button_offset + i / 8] & (1 << (i % 8)))
             input->buttons |= 1u << i;
@@ -2126,12 +2307,12 @@ static bool wii_parse_wine_gamepad(const uint8_t *data, int size, struct wii_inp
 }
 
 // SDL numbers buttons from BTN_JOYSTICK up first, so hid-wiimote's minus (BTN_SELECT) and plus (BTN_START) come first
-static void wii_linux_update(struct ControllerMap *controller, const uint8_t *data, int size, XINPUT_GAMEPAD *gamepad)
+static bool wii_linux_update(struct ControllerMap *controller, const uint8_t *data, int size, XINPUT_GAMEPAD *gamepad)
 {
     struct wii_input input = {0};
     if (!(controller->caps.wine_gamepad ? wii_parse_wine_gamepad(data, size, &input)
                                         : wii_parse_sdl_joystick(&controller->caps, data, size, &input)))
-        return;
+        return false;
 
     if (input.buttons & (1 << 0))
         gamepad->wButtons |= XINPUT_GAMEPAD_BACK;
@@ -2188,6 +2369,7 @@ static void wii_linux_update(struct ControllerMap *controller, const uint8_t *da
     default:
         break;
     }
+    return true;
 }
 
 // The remote's accelerometer is an input device of its own that SDL leaves out, but hid-wiimote lets the logged in user
@@ -2817,6 +2999,15 @@ static void dinput_update(int index)
         int size = hid_read(controllers[index].device, data, sizeof(data));
         if (size <= 0)
         {
+            if (caps.console_type == wii_linux && caps.device_type == gh_guitar)
+            {
+                SHORT tilt = (SHORT)controllers[index].wii_tilt;
+                if (controllers[index].state.Gamepad.sThumbRY != tilt)
+                {
+                    controllers[index].state.Gamepad.sThumbRY = tilt;
+                    controllers[index].state.dwPacketNumber++;
+                }
+            }
             return;
         }
         if (controllers[index].caps.console_type == santroller_2)
@@ -3728,22 +3919,30 @@ static void dinput_update(int index)
             generic_hid_update(controllers[index].generic, data, size, &gamepad_state);
         }
         if (controllers[index].caps.console_type == wii_linux)
-            wii_linux_update(&controllers[index], data, size, &gamepad_state);
+        {
+            if (!wii_linux_update(&controllers[index], data, size, &gamepad_state))
+                return;
+        }
         if (controllers[index].caps.console_type == linux_sdl)
         {
-            if (size >= 1 + caps.axes * 2)
+            int axis_bytes = caps.axis_bytes ? caps.axis_bytes : 2;
+            int header = caps.input_report_id ? 1 : 0;
+            if (header && data[0] != caps.input_report_id)
+                return;
+            if (size < header + caps.axes * axis_bytes)
+                return;
             {
-                int16_t axis0 = *(int16_t *)(data + 1);
-                int16_t axis1 = (caps.axes > 1) ? *(int16_t *)(data + 3) : 0;
-                int16_t axis2 = (caps.axes > 2) ? *(int16_t *)(data + 5) : 0;
-                int16_t axis3 = (caps.axes > 3) ? *(int16_t *)(data + 7) : 0;
+                int16_t axis0 = (caps.axes > 0) ? read_sdl_axis(data, header + 0 * axis_bytes, axis_bytes) : 0;
+                int16_t axis1 = (caps.axes > 1) ? read_sdl_axis(data, header + 1 * axis_bytes, axis_bytes) : 0;
+                int16_t axis2 = (caps.axes > 2) ? read_sdl_axis(data, header + 2 * axis_bytes, axis_bytes) : 0;
+                int16_t axis3 = (caps.axes > 3) ? read_sdl_axis(data, header + 3 * axis_bytes, axis_bytes) : 0;
 
                 bool up = false;
                 bool down = false;
                 bool left = false;
                 bool right = false;
 
-                int hat_offset = 1 + caps.axes * 2;
+                int hat_offset = header + caps.axes * axis_bytes;
                 if (caps.pov && size > hat_offset)
                 {
                     uint8_t hat_val = data[hat_offset] & 0x0F;

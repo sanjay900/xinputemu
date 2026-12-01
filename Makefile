@@ -98,6 +98,13 @@ build/64/proton_identity_test.exe: tests/proton_identity_test.c dumbxinputemu/di
 test-proton-identity: build/64/proton_identity_test.exe
 	wine build/64/proton_identity_test.exe
 
+build/64/wii_sdl_test.exe: tests/wii_sdl_test.c dumbxinputemu/dinput_input.c build/64/hidapi.dll
+	mkdir -p build/64/
+	${GCC64} ${CFLAGS} ${INCLUDE_DIR64} ${LIB_DIR64} $< ${LIBS} -lxinput -o $@
+
+test-wii-sdl: build/64/wii_sdl_test.exe
+	wine build/64/wii_sdl_test.exe
+
 clean:
 	rm -f dumbxinputemu/*.o
 	rm -f xinput1_1/*.o
